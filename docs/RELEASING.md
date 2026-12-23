@@ -38,11 +38,24 @@ The release build turns off any compiler cache (`RUSTC_WRAPPER`): a cache can re
 old update key or interface built in. The script also refuses to publish a build without the current
 key.
 
-**Both platforms.** Release on one computer, then pull and run the script on the other: it sees
-the published version lacks its installer and adds it to the same release and feed. The second
-computer needs the same update key and `gh` signed in.
+**Both platforms.** The owner may release from either macOS or Windows. Release on one computer,
+then pull the resulting `main` and tag on the other and run the same script: it sees the published
+version lacks that computer's installer and adds it to the same release and feed. The second
+computer needs the same update signing key and `gh` signed in. The private key and shared
+passphrase are maintained in the owner's pCloud Tauri key inventory under
+`P:\#DCM-DEVELOPMENT\02-SYNC-DATA\TAURI-KEYS`; the app-specific key is in its `InputInSync`
+subfolder. Configure `TAURI_SIGNING_PRIVATE_KEY` to that `updater.key` path and configure the
+clone-local `inputinsync.signingPassphraseFile` Git setting to the protected
+`SIGNING-PASSPHRASE.txt` path. Never copy either secret into this repository.
 
-Then install on this Mac with
+When asked to build, install and release on Windows, use the current version unless the owner
+explicitly approves a bump. Run `node scripts/release.mjs --keep` to publish the current version
+when it is not already released. If macOS has already published that version, running the script
+on Windows adds the Windows installer to the existing release and update feed. Then install with
+`powershell -ExecutionPolicy Bypass -File scripts/install-windows.ps1` and the installer path
+shown by the release build. The install script verifies and launches the installed app.
+
+Then install on macOS with
 `bash scripts/install-macos.sh /Users/Shared/inputinsync-build/target/release/bundle/macos/InputInSync.app`.
 
 ## Signing keys

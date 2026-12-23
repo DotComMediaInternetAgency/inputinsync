@@ -60,7 +60,8 @@ if (!conf.plugins?.updater?.pubkey) {
   fail("add the update public key to src-tauri/tauri.conf.json first (docs/RELEASING.md).");
 }
 const slug = conf.plugins.updater.endpoints[0].match(/github\.com\/([^/]+\/[^/]+)\//)[1];
-const keyFile = join(homedir(), ".tauri", "inputinsync-updater.key");
+const configuredKeyFile = process.env.TAURI_SIGNING_PRIVATE_KEY || attempt("git", ["config", "inputinsync.signingKeyFile"]);
+const keyFile = configuredKeyFile || join(homedir(), ".tauri", "inputinsync-updater.key");
 if (!process.env.TAURI_SIGNING_PRIVATE_KEY && !existsSync(keyFile)) {
   fail(`the update signing key is missing (${keyFile}).`);
 }
@@ -97,7 +98,7 @@ const current = JSON.parse(readFileSync("package.json", "utf8")).version;
 const [major, minor, patch] = current.split(".").map(Number);
 const next = `${major}.${minor}.${patch + 1}`;
 const released = publishedAssets(`v${current}`);
-const adding = released !== null && !released.some(mine) && !args.has("--bump");
+const adding = released !== null && !args.has("--bump");
 
 console.log(`Current version: ${current}`);
 let version = current;
@@ -111,7 +112,7 @@ if (adding) {
 }
 const tag = `v${version}`;
 if (!adding && publishedAssets(tag) !== null) {
-  fail(`${tag} is already released. Approve a version bump to release again.`);
+  fail(`${tag} is already released. Use its existing release to add or replace this platform, or approve --bump.`);
 }
 
 if (!adding) {
@@ -232,6 +233,9 @@ writeFileSync(latest, JSON.stringify(feed, null, 2));
 files.push(latest);
 
 if (adding) {
+  const old = publishedAssets(tag) || [];
+  const replace = old.filter((asset) => mine(asset) || asset === "latest.json");
+  if (replace.length) run("gh", ["release", "delete-asset", tag, ...replace, "--repo", slug, "--yes"]);
   run("gh", ["release", "upload", tag, ...files, "--repo", slug, "--clobber"]);
 } else {
   const notesFile = join(out, "notes.md");
