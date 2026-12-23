@@ -53,7 +53,7 @@ async function ask(question) {
 
 if (read("git", ["branch", "--show-current"]) !== "main") fail("release from main.");
 if (read("git", ["status", "--porcelain"])) fail("commit or stash your changes first.");
-run("git", ["fetch", "--quiet", "--tags", "origin"]);
+run("git", ["fetch", "--quiet", "--force", "--tags", "origin"]);
 
 const conf = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
 if (!conf.plugins?.updater?.pubkey) {
