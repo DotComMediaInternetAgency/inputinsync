@@ -1,0 +1,894 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>InputInSync Mobile Controller</title>
+  <style>
+    :root {
+      --bg: #141312;
+      --surface-low: #1C1B1A;
+      --surface: #211F1E;
+      --surface-high: #2B2A28;
+      --surface-highest: #363433;
+      --border: #3B3734;
+      --text: #E6E1DF;
+      --text-dim: #D8C3AD;
+      --muted: #A08E7A;
+      --amber: #F59E0B;
+      --amber-fg: #2A1700;
+      --amber-text: #FFC174;
+      --green: #34D399;
+      --green-bg: #064E3B;
+      --green-text: #A7F3D0;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow: hidden; }
+    body { display: flex; flex-direction: column; padding: 12px; gap: 10px; height: 100dvh; user-select: none; -webkit-user-select: none; }
+    [hidden] { display: none !important; }
+
+    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .brand-dot { width: 28px; height: 28px; border-radius: 8px; background: var(--amber); color: var(--amber-fg); display: grid; place-items: center; font-weight: 700; font-size: 14px; flex-shrink: 0; }
+    .host-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .conn-pill { font-size: 11px; font-family: ui-monospace, monospace; color: var(--green); }
+    .top-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .pill-btn { padding: 6px 10px; border-radius: 8px; background: var(--surface-high); border: 1px solid var(--border); color: var(--text); font-size: 12px; cursor: pointer; }
+    .pill-btn.active { background: var(--amber); color: var(--amber-fg); border-color: var(--amber); font-weight: 600; }
+
+    .panel { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+    .pad {
+      flex: 1; min-height: 0; border-radius: 16px; background: var(--surface); border: 1px solid var(--border);
+      background-image: radial-gradient(rgba(216, 195, 173, 0.16) 1px, transparent 1px);
+      background-size: 18px 18px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; padding: 16px; touch-action: none; position: relative;
+    }
+    .pad-hint { font-size: 12px; color: var(--muted); }
+    .pad-stat { margin-top: 6px; font-size: 11px; font-family: ui-monospace, monospace; color: var(--amber-text); }
+
+    .kb-bar { display: flex; gap: 6px; }
+    .kb-input { flex: 1; padding: 9px 12px; border-radius: 10px; background: var(--surface-low); border: 1px solid var(--border); color: var(--text); font-size: 13px; outline: none; }
+    .kb-input:focus { border-color: var(--amber); }
+
+    .mods { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; padding-bottom: 3px; }
+    .key { min-height: 52px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; border-radius: 8px; background: linear-gradient(#3F3C3A, #2B2A28); border: 1px solid #4A4643; box-shadow: 0 3px 0 #0A0909, inset 0 1px 0 rgba(255,255,255,0.09); color: var(--text); font-size: 10px; cursor: pointer; touch-action: manipulation; }
+    .key .sym { font-size: 17px; line-height: 1; height: 17px; }
+    .key .sym svg { width: 15px; height: 15px; fill: currentColor; vertical-align: top; }
+    .key:active, .key.active { transform: translateY(2px); box-shadow: 0 1px 0 #0A0909; }
+    .key.active { background: var(--amber); border-color: var(--amber); color: var(--amber-fg); font-weight: 700; }
+    .brand-dot svg { width: 16px; height: 16px; fill: currentColor; }
+    .pill-btn:disabled { opacity: 0.4; cursor: default; }
+
+    .mirror-bar { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-family: ui-monospace, monospace; color: var(--text-dim); }
+    .mirror-stage { flex: 1; min-height: 0; border-radius: 16px; background: #0F0E0D; border: 1px solid var(--border); position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; touch-action: none; }
+    .mirror-layer { position: absolute; inset: 0; pointer-events: none; transform-origin: 0 0; }
+    .mirror-layer img { position: absolute; max-width: none; }
+    .mirror-pointer { position: absolute; top: 0; left: 0; width: 14px; height: 21px; pointer-events: none; }
+    .mirror-actions { display: flex; gap: 6px; }
+    .zoom-reset { position: absolute; top: 10px; right: 10px; min-height: 32px; background: rgba(43, 42, 40, 0.92); }
+    .floating-seg { position: absolute; bottom: 12px; display: inline-flex; padding: 3px; border-radius: 9999px; background: rgba(43, 42, 40, 0.92); border: 1px solid var(--border); gap: 2px; }
+    .floating-seg button { padding: 5px 12px; border-radius: 9999px; border: 0; background: transparent; color: var(--text-dim); font-size: 11px; font-weight: 500; cursor: pointer; }
+    .floating-seg button.active { background: var(--amber); color: var(--amber-fg); font-weight: 600; }
+
+    .apps-search-row { display: flex; gap: 6px; }
+    .apps-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 2px; }
+    .app-card { position: relative; flex-shrink: 0; border-radius: 12px; overflow: hidden; }
+    .app-row { position: relative; width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; min-height: 56px; border-radius: 12px; background: var(--surface); border: 1px solid var(--border); color: var(--text); text-align: left; cursor: pointer; touch-action: pan-y; transition: margin 0.18s ease-out, width 0.18s ease-out; }
+    .app-label { min-width: 0; }
+    .app-label div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .app-row.active { background: var(--surface-high); border-color: var(--amber); }
+    .app-row.dragging { transition: none; }
+    .app-action { position: absolute; top: 0; bottom: 0; width: 96px; border: 0; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .app-action.hide-app { left: 0; background: var(--amber); color: var(--amber-fg); }
+    .app-action.end-app { right: 0; background: #B91C1C; color: #FFF; }
+    @media (prefers-reduced-motion: reduce) { .app-row { transition: none; } }
+    .app-name { font-size: 13px; font-weight: 600; }
+    .app-title { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .app-badge { width: 8px; height: 8px; border-radius: 9999px; background: var(--green); flex-shrink: 0; }
+
+    .nav { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 4px; border-radius: 14px; background: var(--surface-low); border: 1px solid var(--border); }
+    .nav button { padding: 9px 6px; border-radius: 10px; border: 0; background: transparent; color: var(--text-dim); font-size: 12px; font-weight: 500; cursor: pointer; }
+    .nav button.active { background: var(--surface-highest); color: var(--amber-text); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div id="host-icon" class="brand-dot" aria-hidden="true">⇄</div>
+      <div style="min-width:0">
+        <div id="host-name" class="host-title">InputInSync Host</div>
+        <div id="conn-status" class="conn-pill">● Connecting...</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="switch-btn" class="pill-btn" aria-label="Switch device" onclick="switchDevice()" disabled>⇄</button>
+      <button id="kb-toggle" class="pill-btn" onclick="toggleKb()">⌨</button>
+      <button id="active-app-pill" class="pill-btn" onclick="setMode('apps')">Apps</button>
+    </div>
+  </header>
+
+  <div id="kb-bar" class="kb-bar" hidden>
+    <input id="kb-input" class="kb-input" type="text" placeholder="Type here; it appears on your computer..." aria-label="Type on your computer" enterkeyhint="enter" />
+    <button class="pill-btn" aria-label="Press Enter" onclick="pressEnter()">⏎ Enter</button>
+  </div>
+
+  <!-- Mode 1: Trackpad-Only -->
+  <section id="mode-trackpad" class="panel">
+    <div id="pad" class="pad">
+      <div class="pad-hint">1-finger move · Tap click · 2-finger scroll/right-click</div>
+      <div id="pad-telemetry" class="pad-stat">Trackpad ready</div>
+    </div>
+  </section>
+
+  <!-- Mode 2: Live Screen Mirroring -->
+  <section id="mode-mirror" class="panel" hidden>
+    <div class="mirror-bar">
+      <span id="mirror-res">Live Screen Stream</span>
+      <span class="mirror-actions">
+        <button id="follow-btn" class="pill-btn active" aria-pressed="true" onclick="toggleFollow()">Follow</button>
+        <button id="quality-btn" class="pill-btn" onclick="toggleQuality()">Smooth</button>
+      </span>
+    </div>
+    <div id="mirror-stage" class="mirror-stage">
+      <div id="mirror-layer" class="mirror-layer"><img id="mirror-img" alt="Live screen mirror" hidden /></div>
+      <svg id="mirror-pointer" class="mirror-pointer" viewBox="0 0 12 18" aria-hidden="true" hidden><path d="M1 1v14l3.5-3 2.3 5 2.4-1.1-2.3-4.9H11z" fill="#fff" stroke="#000" stroke-width="1.2"/></svg>
+      <span id="mirror-wait" class="pad-hint">Starting live screen stream...</span>
+      <button id="zoom-reset" class="pill-btn zoom-reset" aria-label="Reset zoom" onclick="resetZoom()" hidden></button>
+      <div class="floating-seg">
+        <button id="touch-trackpad" class="active" onclick="setMirrorTouch(false)">Trackpad</button>
+        <button id="touch-direct" onclick="setMirrorTouch(true)">Direct Touch</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Mode 3: Active Apps Switcher -->
+  <section id="mode-apps" class="panel" hidden>
+    <div class="apps-search-row">
+      <input id="app-filter" class="kb-input" oninput="renderApps()" type="text" placeholder="Search running apps..." />
+      <button class="pill-btn" onclick="requestApps()">↻</button>
+    </div>
+    <div id="apps-list" class="apps-list"></div>
+  </section>
+
+  <div id="keys" class="mods" role="group" aria-label="Keys"></div>
+
+  <nav class="nav">
+    <button id="nav-trackpad" class="active" onclick="setMode('trackpad')">Trackpad</button>
+    <button id="nav-mirror" onclick="setMode('mirror')">Mirror</button>
+    <button id="nav-apps" onclick="setMode('apps')">Apps</button>
+  </nav>
+
+  <script>
+    const token = new URLSearchParams(location.search).get('t') || '';
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws?t=${encodeURIComponent(token)}`);
+    ws.binaryType = 'arraybuffer';
+
+    let apps = [];
+    let modMask = 0;
+    let directTouch = false;
+    let lastFrameUrl = null;
+
+    ws.onopen = () => {
+      document.getElementById('conn-status').textContent = '● P2P Connected';
+      requestApps();
+    };
+    ws.onclose = () => {
+      document.getElementById('conn-status').textContent = '● Disconnected';
+    };
+
+    ws.onmessage = (ev) => {
+      const bytes = new Uint8Array(ev.data);
+      const op = bytes[0];
+      if (op === 0x31 && bytes.length >= 5) {
+        const len = new DataView(bytes.buffer).getUint32(1, true);
+        const json = new TextDecoder().decode(bytes.subarray(5, 5 + len));
+        const payload = JSON.parse(json);
+        apps = payload.apps || [];
+        hostOs = payload.hostOs;
+        renderApps();
+      } else if (op === 0x42 && bytes.length >= 5) {
+        const len = new DataView(bytes.buffer).getUint32(1, true);
+        showHost(JSON.parse(new TextDecoder().decode(bytes.subarray(5, 5 + len))));
+      } else if (op === 0x45 && bytes.length >= 6) {
+        const view = new DataView(bytes.buffer);
+        movePointer(view.getUint16(1, true) / 65535, view.getUint16(3, true) / 65535, bytes[5] !== 0);
+      } else if (op === 0x40 && bytes.length >= 9) {
+        const view = new DataView(bytes.buffer);
+        const w = view.getUint16(1, true);
+        const h = view.getUint16(3, true);
+        const len = view.getUint32(5, true);
+        if (!len) return showCaptureProblem();
+        const jpeg = bytes.subarray(9, 9 + len);
+        const at = 9 + len;
+        const shown = bytes.length >= at + 8
+          ? { x: view.getUint16(at, true) / 65535, y: view.getUint16(at + 2, true) / 65535,
+              w: view.getUint16(at + 4, true) / 65535, h: view.getUint16(at + 6, true) / 65535 }
+          : { x: 0, y: 0, w: 1, h: 1 };
+        const blob = new Blob([jpeg], { type: 'image/jpeg' });
+        if (lastFrameUrl) URL.revokeObjectURL(lastFrameUrl);
+        lastFrameUrl = URL.createObjectURL(blob);
+        const img = document.getElementById('mirror-img');
+        // The picture is placed once decoded, so it never shows in the old spot.
+        img.onload = () => {
+          screenSize = { w, h };
+          frameRegion = shown;
+          img.hidden = false;
+          applyZoom();
+          ackFrame();
+        };
+        img.onerror = ackFrame;
+        img.src = lastFrameUrl;
+        document.getElementById('mirror-wait').hidden = true;
+        document.getElementById('mirror-res').textContent = `${w}×${h} Live`;
+      }
+    };
+
+    // Tells the computer it may send another frame.
+    function ackFrame() {
+      if (ws.readyState === 1) ws.send(new Uint8Array([0x47]));
+    }
+
+    function sendMove(dx, dy) {
+      if (ws.readyState !== 1) return;
+      const buf = new ArrayBuffer(5);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x01); v.setInt16(1, dx, true); v.setInt16(3, dy, true);
+      ws.send(buf);
+    }
+
+    function sendAbsMove(xNorm, yNorm) {
+      if (ws.readyState !== 1) return;
+      const buf = new ArrayBuffer(5);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x02); v.setUint16(1, xNorm, true); v.setUint16(3, yNorm, true);
+      ws.send(buf);
+    }
+
+    function sendWheel(dx, dy) {
+      if (ws.readyState !== 1) return;
+      const buf = new ArrayBuffer(6);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x05); v.setInt16(1, dx, true); v.setInt16(3, dy, true); v.setUint8(5, 1);
+      ws.send(buf);
+    }
+
+    function sendClick(btn) {
+      if (ws.readyState !== 1) return;
+      ws.send(new Uint8Array([0x03, btn]));
+      ws.send(new Uint8Array([0x04, btn]));
+    }
+
+    function sendHidTap(hid, mods = modMask) {
+      if (ws.readyState !== 1) return;
+      for (const op of [0x06, 0x07]) {
+        const buf = new ArrayBuffer(4);
+        const v = new DataView(buf);
+        v.setUint8(0, op); v.setUint16(1, hid, true); v.setUint8(3, mods);
+        ws.send(buf);
+      }
+    }
+
+    function sendText(text) {
+      if (ws.readyState !== 1) return;
+      const enc = new TextEncoder().encode(text);
+      const buf = new Uint8Array(3 + enc.length);
+      buf[0] = 0x08;
+      new DataView(buf.buffer).setUint16(1, enc.length, true);
+      buf.set(enc, 3);
+      ws.send(buf);
+    }
+
+    // Live typing: the host is kept in step with the field. `typed` is what has
+    // been sent so far.
+    const kbInput = document.getElementById('kb-input');
+    const segmenter = window.Intl && Intl.Segmenter ? new Intl.Segmenter() : null;
+    // One entry per character as Backspace sees it, so an emoji counts once.
+    const characters = (text) => segmenter ? Array.from(segmenter.segment(text), (s) => s.segment) : Array.from(text);
+    let typed = '';
+
+    function syncTyping() {
+      if (ws.readyState !== 1) return;
+      const before = characters(typed), after = characters(kbInput.value);
+      if ((modMask & (1 | 4 | 8)) && after.length === before.length + 1) {
+        const hid = shortcutKey(after[after.length - 1]);
+        if (hid !== null && kbInput.value.startsWith(typed)) {
+          sendHidTap(hid);
+          releaseMods();
+          kbInput.value = typed;
+          return;
+        }
+      }
+      let same = 0;
+      while (same < before.length && same < after.length && before[same] === after[same]) same++;
+      // An edit further back (autocorrect, say) retypes everything after it.
+      for (let i = same; i < before.length; i++) sendHidTap(0x2A, 0);
+      // macOS drops the end of a long text event, so send pastes in pieces.
+      let piece = '';
+      for (const character of after.slice(same)) {
+        if (piece && piece.length + character.length > 16) { sendText(piece); piece = ''; }
+        piece += character;
+      }
+      if (piece) sendText(piece);
+      typed = kbInput.value;
+    }
+
+    function clearTyping() {
+      kbInput.value = '';
+      typed = '';
+    }
+
+    function pressEnter() {
+      syncTyping();
+      sendHidTap(0x28, 0);
+      clearTyping();
+      kbInput.focus();
+    }
+
+    kbInput.addEventListener('input', syncTyping);
+    kbInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        pressEnter();
+      } else if (e.key === 'Backspace' && !kbInput.value) {
+        // Deletes text that was on the computer before typing started.
+        sendHidTap(0x2A, 0);
+      }
+    });
+
+    function toggleKb() {
+      const bar = document.getElementById('kb-bar');
+      bar.hidden = !bar.hidden;
+      document.getElementById('kb-toggle').classList.toggle('active', !bar.hidden);
+      clearTyping();
+      if (!bar.hidden) kbInput.focus();
+    }
+
+    function toggleMod(btn) {
+      const bit = Number(btn.dataset.mod);
+      modMask ^= bit;
+      btn.classList.toggle('active', (modMask & bit) !== 0);
+      btn.setAttribute('aria-pressed', String((modMask & bit) !== 0));
+    }
+
+    function releaseMods() {
+      modMask = 0;
+      document.querySelectorAll('#keys [data-mod]').forEach((b) => {
+        b.classList.remove('active');
+        b.setAttribute('aria-pressed', 'false');
+      });
+    }
+
+    // Keys as they are printed on the keyboard of the device being driven.
+    const WIN_LOGO = '<svg viewBox="0 0 16 16"><path d="M0 0h7.5v7.5H0zM8.5 0H16v7.5H8.5zM0 8.5h7.5V16H0zM8.5 8.5H16V16H8.5z"/></svg>';
+    const APPLE_LOGO = '<svg viewBox="0 0 16 16"><path d="M11 0c.1 1.9-1.4 3.500-3 3.400C7.800 1.700 9.300.1 11 0zM13.800 11.600c-.8 1.900-2.100 4.200-3.600 4.200-1 0-1.400-.7-2.500-.7s-1.600.7-2.500.7C3.500 15.800 1.500 11.900 1.500 9c0-2.800 1.800-4.500 3.500-4.500 1.200 0 2 .8 2.800.8.7 0 1.800-.9 3.200-.8 1 0 2.400.4 3.200 1.700-2.600 1.500-2.200 4.700-.4 5.400z"/></svg>';
+    const KEYS = {
+      macos: [
+        { sym: '⎋', label: 'esc', hid: 0x29 }, { sym: '⇥', label: 'tab', hid: 0x2B }, { sym: '⇧', label: 'shift', mod: 2 },
+        { sym: '⌃', label: 'control', mod: 1 }, { sym: '⌥', label: 'option', mod: 4 }, { sym: '⌘', label: 'command', mod: 8 },
+      ],
+      windows: [
+        { sym: '⎋', label: 'Esc', hid: 0x29 }, { sym: '⇥', label: 'Tab', hid: 0x2B }, { sym: '⇧', label: 'Shift', mod: 2 },
+        { sym: '⌃', label: 'Ctrl', mod: 1 }, { sym: WIN_LOGO, label: 'Win', mod: 8 }, { sym: '⎇', label: 'Alt', mod: 4 },
+      ],
+    };
+
+    function renderKeys(os) {
+      releaseMods();
+      const bar = document.getElementById('keys');
+      bar.innerHTML = '';
+      (KEYS[os] || KEYS.macos).forEach((key) => {
+        const b = document.createElement('button');
+        b.className = 'key';
+        b.innerHTML = `<span class="sym" aria-hidden="true">${key.sym}</span><span>${key.label}</span>`;
+        if (key.mod) {
+          b.dataset.mod = key.mod;
+          b.setAttribute('aria-pressed', 'false');
+          b.onclick = () => toggleMod(b);
+        } else {
+          b.onclick = () => sendHidTap(key.hid);
+        }
+        // Keeps the phone's keyboard open while pressing a key.
+        b.onpointerdown = (e) => e.preventDefault();
+        bar.appendChild(b);
+      });
+    }
+
+    let host = null;
+    let currentMode = 'trackpad';
+
+    // The stream always shows the device being controlled.
+    function updateMirror() {
+      sendMirrorToggle(currentMode === 'mirror');
+    }
+
+    function clearMirror(message) {
+      resetZoom();
+      screenSize = null;
+      pointer = null;
+      document.getElementById('mirror-img').hidden = true;
+      applyZoom();
+      document.getElementById('mirror-res').textContent = 'Live Screen Stream';
+      const wait = document.getElementById('mirror-wait');
+      wait.textContent = message;
+      wait.hidden = false;
+    }
+
+    function showCaptureProblem() {
+      const name = host ? host.name : 'the computer';
+      const hint = host && host.os === 'macos' ? ' Allow Screen Recording for InputInSync on that Mac.' : '';
+      clearMirror(`Can't show ${name}'s screen.${hint}`);
+    }
+
+    function showHost(state) {
+      const moved = !host || host.name !== state.name || host.os !== state.os;
+      host = state;
+      const system = state.os === 'windows' ? 'Windows' : state.os === 'macos' ? 'macOS' : state.os;
+      document.getElementById('host-name').textContent = state.name;
+      document.getElementById('conn-status').textContent = `● ${system} · Controlling`;
+      document.getElementById('host-icon').innerHTML = state.os === 'windows' ? WIN_LOGO : APPLE_LOGO;
+      const button = document.getElementById('switch-btn');
+      button.disabled = !state.switchTo;
+      button.setAttribute('aria-label', state.switchTo ? `Switch to ${state.switchTo}` : 'No other device connected');
+      if (!moved) return;
+      hostOs = state.os;
+      renderKeys(state.os);
+      // Text and apps belong to the device just left.
+      clearTyping();
+      apps = [];
+      openCard = null;
+      document.getElementById('active-app-pill').textContent = 'Apps';
+      renderApps();
+      // The last picture belongs to the device just left.
+      clearMirror('Starting live screen stream...');
+      updateMirror();
+    }
+
+    function switchDevice() {
+      if (ws.readyState === 1) ws.send(new Uint8Array([0x43]));
+    }
+
+    // With Ctrl, Alt or Cmd/Win held, a typed letter or digit is a shortcut.
+    function shortcutKey(character) {
+      const c = character.toLowerCase();
+      if (c >= 'a' && c <= 'z') return 0x04 + c.charCodeAt(0) - 97;
+      if (c >= '1' && c <= '9') return 0x1E + Number(c) - 1;
+      return c === '0' ? 0x27 : null;
+    }
+
+    let dataSaver = false;
+    let baseWidth = 960;
+    let sentView = '';
+    const FULL = { x: 0, y: 0, w: 1, h: 1 };
+    // The part of the screen asked for, the part in the current picture, and the
+    // size of the whole screen.
+    let wantedRegion = FULL;
+    let frameRegion = FULL;
+    let screenSize = null;
+
+    // Zoomed in, only what is in view is asked for, with a margin so that small
+    // pans need nothing new.
+    function regionInView() {
+      const pic = pictureRect();
+      if (!pic || zoom.scale <= 1.05) return FULL;
+      const clip = (from, size) => {
+        const a = Math.max(0, from), b = Math.min(1, from + size);
+        return [a, Math.max(0, b - a)];
+      };
+      const [x, w] = clip((-zoom.x / zoom.scale - pic.x) / pic.w, pic.W / zoom.scale / pic.w);
+      const [y, h] = clip((-zoom.y / zoom.scale - pic.y) / pic.h, pic.H / zoom.scale / pic.h);
+      const r = wantedRegion;
+      const covered = x >= r.x - 0.001 && y >= r.y - 0.001 && x + w <= r.x + r.w + 0.001 && y + h <= r.y + r.h + 0.001;
+      if (covered && r.w <= w * 2 && r.h <= h * 2) return r;
+      const [nx, nw] = clip(x - w * 0.25, w * 1.5);
+      const [ny, nh] = clip(y - h * 0.25, h * 1.5);
+      return { x: nx, y: ny, w: nw, h: nh };
+    }
+
+    // As many pixels as the phone can show for that part.
+    function wantedWidth() {
+      const cap = dataSaver ? 640 : baseWidth > 960 || zoom.scale > 1.3 ? 1920 : 1280;
+      const pic = pictureRect();
+      if (!pic) return Math.min(cap, baseWidth);
+      const pixels = wantedRegion.w * pic.w * zoom.scale * (window.devicePixelRatio || 1);
+      return Math.min(cap, Math.max(320, Math.ceil(pixels / 160) * 160));
+    }
+
+    function sendMirrorToggle(enabled) {
+      if (ws.readyState !== 1) return;
+      wantedRegion = enabled ? regionInView() : FULL;
+      const width = wantedWidth();
+      const buf = new ArrayBuffer(13);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x41); v.setUint8(1, enabled ? 1 : 0); v.setUint8(2, 30); v.setUint16(3, width, true);
+      [wantedRegion.x, wantedRegion.y, wantedRegion.w, wantedRegion.h].forEach((n, i) => {
+        v.setUint16(5 + i * 2, Math.round(n * 65535), true);
+      });
+      ws.send(buf);
+      sentView = JSON.stringify([wantedRegion, width]);
+    }
+
+    function toggleQuality() {
+      const btn = document.getElementById('quality-btn');
+      dataSaver = !dataSaver;
+      baseWidth = 960;
+      btn.textContent = dataSaver ? 'Data saver' : 'Smooth';
+      sendMirrorToggle(true);
+    }
+
+    function setMirrorTouch(direct) {
+      directTouch = direct;
+      document.getElementById('touch-trackpad').classList.toggle('active', !direct);
+      document.getElementById('touch-direct').classList.toggle('active', direct);
+    }
+
+    function requestApps() {
+      if (ws.readyState === 1) ws.send(new Uint8Array([0x30]));
+    }
+
+    function sendAppMessage(size, op, pid, action) {
+      if (ws.readyState !== 1) return;
+      const buf = new ArrayBuffer(size);
+      const v = new DataView(buf);
+      v.setUint8(0, op); v.setUint32(1, pid, true);
+      if (action !== undefined) v.setUint8(5, action);
+      ws.send(buf);
+    }
+
+    // The host sends a fresh list once it has carried these out.
+    function activateApp(pid) {
+      sendAppMessage(13, 0x32, pid);
+      apps.forEach((a) => { a.isActive = a.pid === pid; });
+      renderApps();
+    }
+
+    function appAction(pid, action) {
+      openCard = null;
+      sendAppMessage(6, 0x33, pid, action);
+      // End task takes the card away at once; hiding leaves it listed.
+      if (action === 2) apps = apps.filter((a) => a.pid !== pid);
+      renderApps();
+    }
+
+    function setMode(mode) {
+      ['trackpad', 'mirror', 'apps'].forEach((m) => {
+        document.getElementById(`mode-${m}`).hidden = m !== mode;
+        document.getElementById(`nav-${m}`).classList.toggle('active', m === mode);
+      });
+      if (mode !== 'mirror') resetZoom();
+      currentMode = mode;
+      document.getElementById('keys').hidden = mode === 'apps';
+      updateMirror();
+      if (mode === 'apps') requestApps();
+    }
+
+    const SWIPE_WIDTH = 96;
+    let openCard = null; // { pid, offset }
+    let swiping = false;
+    let hostOs = '';
+
+    function element(tag, className, text) {
+      const el = document.createElement(tag);
+      el.className = className;
+      if (text !== undefined) el.textContent = text;
+      return el;
+    }
+
+    // Swipe left for End task, right for Hide; tap to switch to the app.
+    function appCard(app) {
+      const card = element('div', 'app-card');
+      const hide = element('button', 'app-action hide-app', hostOs === 'windows' ? 'Minimize' : 'Hide');
+      const end = element('button', 'app-action end-app', 'End task');
+      const row = element('button', `app-row ${app.isActive ? 'active' : ''}`);
+      const label = element('div', 'app-label');
+      label.append(element('div', 'app-name', app.name), element('div', 'app-title', app.title));
+      row.append(label);
+      if (app.isActive) row.append(element('span', 'app-badge'));
+
+      let offset = openCard && openCard.pid === app.pid ? openCard.offset : 0;
+      let start = null;
+      const place = (x) => {
+        // The row narrows rather than slides, so the app's name stays readable.
+        row.style.marginLeft = `${Math.max(0, x)}px`;
+        row.style.width = `calc(100% - ${Math.abs(x)}px)`;
+        // Only the side being revealed is shown.
+        hide.style.opacity = x > 0 ? '1' : '0';
+        end.style.opacity = x < 0 ? '1' : '0';
+      };
+      const settle = (x) => {
+        offset = x;
+        openCard = x ? { pid: app.pid, offset: x } : null;
+        place(x);
+      };
+      place(offset);
+
+      row.addEventListener('pointerdown', (e) => {
+        start = { x: e.clientX, y: e.clientY, from: offset, moved: false };
+      });
+      row.addEventListener('pointermove', (e) => {
+        if (!start) return;
+        const dx = e.clientX - start.x;
+        if (!start.moved) {
+          if (Math.abs(dx) < 10 || Math.abs(dx) < Math.abs(e.clientY - start.y)) return;
+          start.moved = swiping = true;
+          row.classList.add('dragging');
+          try { row.setPointerCapture(e.pointerId); } catch { /* finger already lifted */ }
+          // Close any other open card.
+          document.querySelectorAll('.app-card').forEach((other) => { if (other !== card) other.close(); });
+        }
+        offset = Math.max(-SWIPE_WIDTH, Math.min(SWIPE_WIDTH, start.from + dx));
+        place(offset);
+      });
+      const release = () => {
+        if (!start) return;
+        const { moved } = start;
+        start.done = true;
+        if (moved) {
+          row.classList.remove('dragging');
+          settle(Math.abs(offset) > SWIPE_WIDTH / 2 ? Math.sign(offset) * SWIPE_WIDTH : 0);
+          // The click that follows a drag must not switch apps.
+          setTimeout(() => { start = null; swiping = false; }, 0);
+        } else {
+          start = null;
+        }
+      };
+      row.addEventListener('pointerup', release);
+      row.addEventListener('pointercancel', release);
+      row.onclick = () => {
+        if (start && start.done) return;
+        if (offset) settle(0);
+        else activateApp(app.pid);
+      };
+      hide.onclick = () => appAction(app.pid, 1);
+      end.onclick = () => appAction(app.pid, 2);
+      // Keyboard users reach the hidden buttons by tabbing to them.
+      hide.onfocus = () => settle(SWIPE_WIDTH);
+      end.onfocus = () => settle(-SWIPE_WIDTH);
+      card.close = () => { offset = 0; place(0); };
+      card.append(hide, end, row);
+      return card;
+    }
+
+    function renderApps() {
+      // Rebuilding the list would drop a card from under the finger.
+      if (swiping) return;
+      const q = (document.getElementById('app-filter').value || '').toLowerCase();
+      const list = document.getElementById('apps-list');
+      list.innerHTML = '';
+      apps.filter((a) => (a.name + ' ' + a.title).toLowerCase().includes(q)).forEach((app) => {
+        if (app.isActive) document.getElementById('active-app-pill').textContent = app.name;
+        list.appendChild(appCard(app));
+      });
+    }
+
+    // Trackpad gestures
+    const activePointers = new Map();
+    let moved = false;
+    const pad = document.getElementById('pad');
+    pad.addEventListener('pointerdown', (e) => {
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      moved = false;
+    });
+    pad.addEventListener('pointermove', (e) => {
+      const prev = activePointers.get(e.pointerId);
+      if (!prev) return;
+      const dx = Math.round((e.clientX - prev.x) * 1.6);
+      const dy = Math.round((e.clientY - prev.y) * 1.6);
+      if (dx !== 0 || dy !== 0) {
+        moved = true;
+        if (activePointers.size >= 2) {
+          sendWheel(dx, dy);
+          document.getElementById('pad-telemetry').textContent = `scroll dx:${dx} dy:${dy}`;
+        } else {
+          sendMove(dx, dy);
+          document.getElementById('pad-telemetry').textContent = `dx:${dx} dy:${dy}`;
+        }
+        activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+    });
+    pad.addEventListener('pointerup', (e) => {
+      const count = activePointers.size;
+      activePointers.delete(e.pointerId);
+      if (!moved) sendClick(count >= 2 ? 1 : 0);
+    });
+    pad.addEventListener('pointercancel', (e) => activePointers.delete(e.pointerId));
+
+    renderKeys('macos');
+
+    // Mirror gestures: pinch to zoom, two fingers to pan.
+    const stage = document.getElementById('mirror-stage');
+    const mirrorImg = document.getElementById('mirror-img');
+    const mirrorLayer = document.getElementById('mirror-layer');
+    const mirrorPointer = document.getElementById('mirror-pointer');
+    let pointer = null;
+    let follow = true;
+    let followPaused = false;
+    const MAX_ZOOM = 5;
+    const zoom = { scale: 1, x: 0, y: 0 };
+    const fingers = new Map();
+    let gesture = null;
+
+    // Where the picture sits in the unzoomed stage, inside any letterbox bars.
+    function pictureRect() {
+      const W = stage.clientWidth, H = stage.clientHeight;
+      const nw = screenSize?.w, nh = screenSize?.h;
+      if (!W || !H || !nw || !nh) return null;
+      const k = Math.min(W / nw, H / nh);
+      return { x: (W - nw * k) / 2, y: (H - nh * k) / 2, w: nw * k, h: nh * k, W, H };
+    }
+
+    function stagePoint(e) {
+      const r = stage.getBoundingClientRect();
+      return { x: e.clientX - r.left - stage.clientLeft, y: e.clientY - r.top - stage.clientTop };
+    }
+
+    // Keeps the zoomed picture covering the stage, or centred where it is smaller.
+    function applyZoom() {
+      const pic = pictureRect();
+      if (pic) {
+        const s = zoom.scale;
+        const clamp = (t, start, size, room) => s * size <= room
+          ? (room - s * size) / 2 - s * start
+          : Math.min(-s * start, Math.max(room - s * (start + size), t));
+        zoom.x = clamp(zoom.x, pic.x, pic.w, pic.W);
+        zoom.y = clamp(zoom.y, pic.y, pic.h, pic.H);
+      }
+      const zoomed = zoom.scale > 1;
+      mirrorLayer.style.transform = zoomed ? `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` : '';
+      if (pic) {
+        // The picture covers its own part of the screen.
+        Object.assign(mirrorImg.style, {
+          left: `${pic.x + frameRegion.x * pic.w}px`,
+          top: `${pic.y + frameRegion.y * pic.h}px`,
+          width: `${frameRegion.w * pic.w}px`,
+          height: `${frameRegion.h * pic.h}px`,
+        });
+      }
+      drawPointer(pic);
+      const reset = document.getElementById('zoom-reset');
+      reset.hidden = !zoomed;
+      reset.textContent = `${zoom.scale.toFixed(1)}× ✕`;
+    }
+
+    // Drawn outside the zoomed layer, so it keeps its size.
+    function drawPointer(pic) {
+      const visible = pic && pointer && pointer.visible && !mirrorImg.hidden;
+      mirrorPointer.toggleAttribute('hidden', !visible);
+      if (!visible) return;
+      const x = zoom.x + (pic.x + pointer.x * pic.w) * zoom.scale;
+      const y = zoom.y + (pic.y + pointer.y * pic.h) * zoom.scale;
+      mirrorPointer.style.transform = `translate(${x}px, ${y}px)`;
+    }
+
+    // Pans the zoomed view so that the pointer stays away from its edges.
+    function followPointer() {
+      const pic = pictureRect();
+      if (!follow || followPaused || zoom.scale <= 1 || fingers.size >= 2 || !pic || !pointer?.visible) return;
+      const keep = (offset, at, room) => {
+        const margin = room * 0.2;
+        const shown = offset + at * zoom.scale;
+        return offset + Math.min(room - margin, Math.max(margin, shown)) - shown;
+      };
+      zoom.x = keep(zoom.x, pic.x + pointer.x * pic.w, pic.W);
+      zoom.y = keep(zoom.y, pic.y + pointer.y * pic.h, pic.H);
+    }
+
+    function movePointer(x, y, visible) {
+      // A view dragged away stays put until the pointer moves again.
+      if (!pointer || pointer.x !== x || pointer.y !== y) followPaused = false;
+      pointer = { x, y, visible };
+      followPointer();
+      applyZoom();
+      updateStreamView();
+    }
+
+    function toggleFollow() {
+      follow = !follow;
+      followPaused = false;
+      const button = document.getElementById('follow-btn');
+      button.classList.toggle('active', follow);
+      button.setAttribute('aria-pressed', follow);
+      followPointer();
+      applyZoom();
+      updateStreamView();
+    }
+
+    // Asks again only when the view needs other pixels, and not on every move.
+    let viewTimer = null;
+    function updateStreamView() {
+      if (viewTimer || currentMode !== 'mirror') return;
+      viewTimer = setTimeout(() => {
+        viewTimer = null;
+        if (currentMode !== 'mirror') return;
+        const previous = wantedRegion;
+        wantedRegion = regionInView();
+        const changed = JSON.stringify([wantedRegion, wantedWidth()]) !== sentView;
+        wantedRegion = previous;
+        if (changed) sendMirrorToggle(true);
+      }, 60);
+    }
+
+    function resetZoom() {
+      const was = zoom.scale;
+      zoom.scale = 1; zoom.x = 0; zoom.y = 0;
+      applyZoom();
+      if (was > 1) updateStreamView();
+    }
+
+    function tapAt(point) {
+      if (!directTouch) return sendClick(0);
+      const pic = pictureRect();
+      if (!pic) return;
+      const x = ((point.x - zoom.x) / zoom.scale - pic.x) / pic.w;
+      const y = ((point.y - zoom.y) / zoom.scale - pic.y) / pic.h;
+      if (x < 0 || x > 1 || y < 0 || y > 1) return;
+      sendAbsMove(Math.round(x * 65535), Math.round(y * 65535));
+      sendClick(0);
+    }
+
+    stage.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return;
+      try { stage.setPointerCapture(e.pointerId); } catch { /* finger already lifted */ }
+      const point = stagePoint(e);
+      fingers.set(e.pointerId, point);
+      if (fingers.size === 1) gesture = { start: point, last: point, moved: false, multi: false };
+      else gesture.multi = true;
+    });
+
+    stage.addEventListener('pointermove', (e) => {
+      if (!fingers.has(e.pointerId)) return;
+      const point = stagePoint(e);
+      if (fingers.size >= 2) {
+        const measure = () => {
+          const [a, b] = [...fingers.values()];
+          return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y) };
+        };
+        const before = measure();
+        fingers.set(e.pointerId, point);
+        const after = measure();
+        if (!before.d || !pictureRect()) return;
+        const scale = Math.min(MAX_ZOOM, Math.max(1, zoom.scale * (after.d / before.d)));
+        const ratio = scale / zoom.scale;
+        zoom.x = after.x - (before.x - zoom.x) * ratio;
+        zoom.y = after.y - (before.y - zoom.y) * ratio;
+        zoom.scale = scale;
+        followPaused = true;
+        applyZoom();
+        updateStreamView();
+        return;
+      }
+      fingers.set(e.pointerId, point);
+      // A finger left over from a pinch must not move or click anything.
+      if (gesture.multi) return;
+      if (directTouch) {
+        if (!gesture.moved && Math.hypot(point.x - gesture.start.x, point.y - gesture.start.y) < 8) return;
+        gesture.moved = true;
+        zoom.x += point.x - gesture.last.x;
+        zoom.y += point.y - gesture.last.y;
+        gesture.last = point;
+        followPaused = true;
+        applyZoom();
+        updateStreamView();
+      } else {
+        const dx = Math.round((point.x - gesture.last.x) * 1.6);
+        const dy = Math.round((point.y - gesture.last.y) * 1.6);
+        if (dx !== 0 || dy !== 0) {
+          gesture.moved = true;
+          sendMove(dx, dy);
+          gesture.last = point;
+        }
+      }
+    });
+
+    function liftFinger(e, cancelled) {
+      if (!fingers.delete(e.pointerId) || fingers.size) return;
+      if (!cancelled && !gesture.multi && !gesture.moved) tapAt(stagePoint(e));
+      gesture = null;
+      updateStreamView();
+    }
+    stage.addEventListener('pointerup', (e) => liftFinger(e, false));
+    stage.addEventListener('pointercancel', (e) => liftFinger(e, true));
+    new ResizeObserver(applyZoom).observe(stage);
+  </script>
+</body>
+</html>

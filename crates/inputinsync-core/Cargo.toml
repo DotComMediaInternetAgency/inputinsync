@@ -1,0 +1,19 @@
+[package]
+name = "inputinsync-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+dirs = "6.0"
+futures-util = { version = "0.3", features = ["sink"] }
+hmac = "0.13"
+inputinsync-platform = { path = "../inputinsync-platform" }
+inputinsync-protocol = { path = "../inputinsync-protocol" }
+rand = "0.9"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tokio.workspace = true
+tracing.workspace = true

@@ -1,0 +1,1417 @@
+//! The KVM session state machine: which device the pointer is on, how it moves
+//! between screens and what is currently held down.
+//!
+//! Nothing here touches the OS or the network. Every call returns [`Action`]s,
+//! which the engine performs after releasing its locks.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use inputinsync_platform::{KvmHookEvent, Rect};
+use inputinsync_protocol::{ScreenEdge, SwitchTrigger, WireMessage};
+
+use crate::stats::{Method, Tally};
+use crate::TriggerMatcher;
+
+/// Local mouse travel that takes the pointer back when control is not shared.
+const TAKEOVER_DISTANCE: i32 = 6;
+/// Local mouse travel that counts as deliberate use, within `TOUCH_WINDOW`.
+const TOUCH_DISTANCE: i32 = 40;
+const TOUCH_WINDOW: Duration = Duration::from_millis(300);
+/// A device in use this recently does not give its input away.
+const BUSY_FOR: Duration = Duration::from_secs(1);
+const CLAIM_COOLDOWN: Duration = Duration::from_secs(1);
+/// A push at an edge starts over after a pause this long.
+const PUSH_GAP: Duration = Duration::from_millis(200);
+const HANDOFF_COOLDOWN: Duration = Duration::from_secs(2);
+/// Distance from the edge at which the pointer appears after crossing.
+const ENTRY_INSET: i32 = 3;
+const ESCAPE_HID: u16 = 0x0B; // H, with Ctrl + Alt + Cmd/Win
+const ESCAPE_MODIFIERS: u8 = 1 | 4 | 8;
+
+/// A warp animation to draw at a screen edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarpEffect {
+    pub edge: ScreenEdge,
+    /// Where the pointer crosses, in desktop coordinates.
+    pub x: i32,
+    pub y: i32,
+    /// True where the pointer arrives, false where it leaves.
+    pub entering: bool,
+    /// Bounds of the screen the pointer is on.
+    pub screen: Rect,
+    /// Text shown beside the animation.
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Action {
+    /// Send to a device that this one controls.
+    ToTarget(String, WireMessage),
+    /// Send back to the device that controls this one.
+    ToController(String, WireMessage),
+    Lock(bool),
+    SetCursor(i32, i32),
+    Active(Option<String>),
+    Effect(WarpEffect),
+    Handoff,
+    /// Choose a device to send the front browser tab to.
+    SendTab,
+    /// The same, for text.
+    SendText,
+    Move(i16, i16),
+    Button(u8, bool),
+    Key(u16, u8, bool),
+    Wheel(i16, i16),
+    Text(String),
+    MoveTo(u16, u16),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PeerView {
+    pub id: String,
+    pub edge: ScreenEdge,
+    pub name: String,
+}
+
+pub(crate) struct Ctx<'a> {
+    pub screens: &'a [Rect],
+    /// Paired peers with a live link.
+    pub peers: &'a [PeerView],
+    pub primary: &'a SwitchTrigger,
+    pub secondary: &'a SwitchTrigger,
+    /// Opens the send-a-tab picker.
+    pub tab: &'a SwitchTrigger,
+    /// Opens the send-text picker.
+    pub text: &'a SwitchTrigger,
+    pub window_ms: u16,
+    /// Current pointer position.
+    pub cursor: (i32, i32),
+    /// Whether this device's own input may join in while it is controlled.
+    pub shared_control: bool,
+}
+
+#[derive(Debug)]
+struct Remote {
+    peer_id: String,
+    seq: u32,
+}
+
+#[derive(Debug)]
+struct Controlled {
+    peer_id: String,
+    entry_edge: ScreenEdge,
+    seq: u32,
+}
+
+/// How hard the pointer must push against a shared edge before it crosses.
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct Resistance {
+    pub distance: i32,
+    pub hold: Duration,
+}
+
+/// A push against an edge that has not crossed yet.
+#[derive(Debug)]
+struct Push {
+    since: Instant,
+    last: Instant,
+    travelled: i32,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Kvm {
+    pub resistance: Resistance,
+    /// Things to count, collected by the engine.
+    pub tallies: Vec<Tally>,
+    push: Option<Push>,
+    /// The device the pointer went to from here, until this one is used again.
+    away: Option<String>,
+    /// When this device's own input was last used on purpose.
+    used: Option<Instant>,
+    /// Recent mouse travel: when it began and how far it went.
+    travel: Option<(Instant, i32)>,
+    last_claim: Option<Instant>,
+    matcher: TriggerMatcher,
+    seq: u32,
+    // This device controlling another one.
+    remote: Option<Remote>,
+    sent_keys: HashSet<u16>,
+    sent_buttons: HashSet<u8>,
+    /// Buttons and keys that triggered a switch: their release is swallowed too.
+    eat_buttons: HashSet<u8>,
+    eat_keys: HashSet<u16>,
+    held_buttons: HashSet<u8>,
+    modifiers: u8,
+    /// A modifier pressed on its own so far.
+    tap: Option<u8>,
+    last_handoff: Option<Instant>,
+    /// A jump back that is waiting for the other device's pointer position.
+    returning: Option<(String, u32)>,
+    // Another device controlling this one.
+    controlled: Option<Controlled>,
+    injected_keys: HashSet<u16>,
+    injected_buttons: HashSet<u8>,
+}
+
+impl Kvm {
+    /// No keyboard or mouse is being shared, either way.
+    pub fn idle(&self) -> bool {
+        self.remote.is_none() && self.controlled.is_none()
+    }
+}
+
+pub(crate) fn opposite(edge: ScreenEdge) -> ScreenEdge {
+    match edge {
+        ScreenEdge::Left => ScreenEdge::Right,
+        ScreenEdge::Right => ScreenEdge::Left,
+        ScreenEdge::Top => ScreenEdge::Bottom,
+        ScreenEdge::Bottom => ScreenEdge::Top,
+    }
+}
+
+fn modifier_bit(hid: u16) -> Option<u8> {
+    match hid {
+        0xE0 | 0xE4 => Some(1),
+        0xE1 | 0xE5 => Some(2),
+        0xE2 | 0xE6 => Some(4),
+        0xE3 | 0xE7 => Some(8),
+        _ => None,
+    }
+}
+
+/// Swaps Ctrl and Cmd/Win between macOS and Windows, so that shortcuts such as
+/// copy and paste use the key the user is used to.
+pub(crate) fn translate_key(hid: u16, modifiers: u8, from_os: &str, to_os: &str) -> (u16, u8) {
+    if from_os == to_os {
+        return (hid, modifiers);
+    }
+    let hid = match hid {
+        0xE0 => 0xE3,
+        0xE3 => 0xE0,
+        0xE4 => 0xE7,
+        0xE7 => 0xE4,
+        other => other,
+    };
+    let swapped = (modifiers & !(1 | 8)) | ((modifiers & 1) << 3) | ((modifiers & 8) >> 3);
+    (hid, swapped)
+}
+
+fn screen_at(screens: &[Rect], x: i32, y: i32) -> Option<Rect> {
+    screens.iter().copied().find(|s| s.contains(x, y))
+}
+
+/// The screen holding the point, or else the closest one.
+fn nearest_screen(screens: &[Rect], x: i32, y: i32) -> Option<Rect> {
+    screens.iter().copied().min_by_key(|s| {
+        let dx = i64::from(x - x.clamp(s.x, s.right()));
+        let dy = i64::from(y - y.clamp(s.y, s.bottom()));
+        dx * dx + dy * dy
+    })
+}
+
+/// Whether a move from `(x, y)` pushes past `edge` of the whole desktop.
+fn pushes(screens: &[Rect], x: i32, y: i32, dx: i32, dy: i32, edge: ScreenEdge) -> bool {
+    let Some(s) = nearest_screen(screens, x, y) else {
+        return false;
+    };
+    let x = x.clamp(s.x, s.right());
+    let y = y.clamp(s.y, s.bottom());
+    match edge {
+        ScreenEdge::Left => dx < 0 && x <= s.x && screen_at(screens, s.x - 1, y).is_none(),
+        ScreenEdge::Right => {
+            dx > 0 && x >= s.right() - 1 && screen_at(screens, s.right() + 1, y).is_none()
+        }
+        ScreenEdge::Top => dy < 0 && y <= s.y && screen_at(screens, x, s.y - 1).is_none(),
+        ScreenEdge::Bottom => {
+            dy > 0 && y >= s.bottom() - 1 && screen_at(screens, x, s.bottom() + 1).is_none()
+        }
+    }
+}
+
+fn union(screens: &[Rect]) -> Rect {
+    let left = screens.iter().map(|s| s.x).min().unwrap_or(0);
+    let top = screens.iter().map(|s| s.y).min().unwrap_or(0);
+    let right = screens.iter().map(Rect::right).max().unwrap_or(0);
+    let bottom = screens.iter().map(Rect::bottom).max().unwrap_or(0);
+    Rect {
+        x: left,
+        y: top,
+        w: right - left + 1,
+        h: bottom - top + 1,
+    }
+}
+
+/// Position along an edge as `0..=65535` of the desktop, so that devices with
+/// different resolutions line up.
+fn position_on_edge(screens: &[Rect], edge: ScreenEdge, x: i32, y: i32) -> u16 {
+    let all = union(screens);
+    let (value, start, length) = match edge {
+        ScreenEdge::Left | ScreenEdge::Right => (y, all.y, all.h),
+        ScreenEdge::Top | ScreenEdge::Bottom => (x, all.x, all.w),
+    };
+    let span = i64::from((length - 1).max(1));
+    (i64::from(value - start).clamp(0, span) * 65535 / span) as u16
+}
+
+/// Position within the screen holding the point, as `0..=65535` on both axes.
+fn position_on_screen(screens: &[Rect], x: i32, y: i32) -> Option<(u16, u16)> {
+    let s = nearest_screen(screens, x, y)?;
+    let norm = |value: i32, start: i32, length: i32| {
+        let span = i64::from((length - 1).max(1));
+        (i64::from(value - start).clamp(0, span) * 65535 / span) as u16
+    };
+    Some((norm(x, s.x, s.w), norm(y, s.y, s.h)))
+}
+
+/// The same relative position on the screen that holds `cursor`.
+fn point_on_screen(screens: &[Rect], cursor: (i32, i32), pos: (u16, u16)) -> Option<(i32, i32)> {
+    let s = nearest_screen(screens, cursor.0, cursor.1)?;
+    let along = |norm: u16, start: i32, length: i32| {
+        start + ((i64::from(norm) * i64::from((length - 1).max(0)) + 32767) / 65535) as i32
+    };
+    Some((along(pos.0, s.x, s.w), along(pos.1, s.y, s.h)))
+}
+
+/// Where the pointer appears when it arrives through `edge`.
+fn entry_point(screens: &[Rect], edge: ScreenEdge, pos: u16) -> (i32, i32) {
+    let all = union(screens);
+    let along = |start: i32, length: i32| {
+        start + (i64::from(pos) * i64::from((length - 1).max(0)) / 65535) as i32
+    };
+    let (x, y) = match edge {
+        ScreenEdge::Left => (all.x, along(all.y, all.h)),
+        ScreenEdge::Right => (all.right(), along(all.y, all.h)),
+        ScreenEdge::Top => (along(all.x, all.w), all.y),
+        ScreenEdge::Bottom => (along(all.x, all.w), all.bottom()),
+    };
+    let Some(s) = nearest_screen(screens, x, y) else {
+        return (x, y);
+    };
+    let x = x.clamp(s.x, s.right());
+    let y = y.clamp(s.y, s.bottom());
+    match edge {
+        ScreenEdge::Left => (s.x + ENTRY_INSET, y),
+        ScreenEdge::Right => (s.right() - ENTRY_INSET, y),
+        ScreenEdge::Top => (x, s.y + ENTRY_INSET),
+        ScreenEdge::Bottom => (x, s.bottom() - ENTRY_INSET),
+    }
+}
+
+fn effect(screens: &[Rect], edge: ScreenEdge, x: i32, y: i32, entering: bool) -> Option<Action> {
+    let screen = nearest_screen(screens, x, y)?;
+    Some(Action::Effect(WarpEffect {
+        edge,
+        x: x.clamp(screen.x, screen.right()),
+        y: y.clamp(screen.y, screen.bottom()),
+        entering,
+        screen,
+        label: None,
+    }))
+}
+
+/// Writes on the animation which device the input is going to.
+fn named(action: Action, name: &str) -> Action {
+    match action {
+        Action::Effect(effect) => Action::Effect(WarpEffect {
+            label: Some(format!("Input → {name}")),
+            ..effect
+        }),
+        other => other,
+    }
+}
+
+impl Kvm {
+    /// Whether pushing at an edge has now been firm enough to cross it.
+    fn pushed_through(&mut self, dx: i32, dy: i32, edge: ScreenEdge, now: Instant) -> bool {
+        let outward = match edge {
+            ScreenEdge::Left => -dx,
+            ScreenEdge::Right => dx,
+            ScreenEdge::Top => -dy,
+            ScreenEdge::Bottom => dy,
+        };
+        let push = match self.push.take() {
+            Some(p) if now.duration_since(p.last) <= PUSH_GAP => Push {
+                last: now,
+                travelled: p.travelled.saturating_add(outward),
+                ..p
+            },
+            stale => {
+                if stale.is_some() {
+                    self.tallies.push(Tally::Blocked);
+                }
+                Push {
+                    since: now,
+                    last: now,
+                    travelled: outward,
+                }
+            }
+        };
+        let through = push.travelled >= self.resistance.distance
+            && now.duration_since(push.since) >= self.resistance.hold;
+        if !through {
+            self.push = Some(push);
+        }
+        through
+    }
+
+    /// Ends a push that moved away from the edge before crossing.
+    fn drop_push(&mut self) {
+        if self.push.take().is_some() {
+            self.tallies.push(Tally::Blocked);
+        }
+    }
+
+    /// Records local use. Returns whether it was plainly on purpose: a click,
+    /// a key press or a clear mouse movement.
+    fn note_use(&mut self, event: &KvmHookEvent, now: Instant) -> bool {
+        let deliberate = match *event {
+            KvmHookEvent::Button { down, .. } | KvmHookEvent::Key { down, .. } => down,
+            KvmHookEvent::PointerMove { dx, dy, .. } => {
+                let (since, far) = self
+                    .travel
+                    .filter(|(since, _)| now.duration_since(*since) <= TOUCH_WINDOW)
+                    .unwrap_or((now, 0));
+                let far =
+                    far.saturating_add(dx.saturating_abs().saturating_add(dy.saturating_abs()));
+                self.travel = Some((since, far));
+                far >= TOUCH_DISTANCE
+            }
+            // Scrolling can coast after the fingers lift.
+            KvmHookEvent::Wheel { .. } => false,
+        };
+        if deliberate || matches!(event, KvmHookEvent::Wheel { .. }) {
+            self.used = Some(now);
+        }
+        deliberate
+    }
+
+    /// Input from this device's own keyboard, mouse or trackpad. Using the
+    /// device the pointer left asks the other one to send its input here.
+    pub fn on_hook(&mut self, event: KvmHookEvent, ctx: &Ctx, now: Instant) -> (bool, Vec<Action>) {
+        let deliberate = self.note_use(&event, now);
+        let (swallow, mut out) = self.on_local(event, ctx, now);
+        let idle = self.remote.is_none() && self.controlled.is_none();
+        let rested = self
+            .last_claim
+            .is_none_or(|t| now.duration_since(t) >= CLAIM_COOLDOWN);
+        if deliberate && !swallow && ctx.shared_control && idle && rested {
+            if let Some(peer) = ctx
+                .peers
+                .iter()
+                .find(|p| self.away.as_deref() == Some(p.id.as_str()))
+            {
+                self.last_claim = Some(now);
+                out.push(Action::ToTarget(peer.id.clone(), WireMessage::Claim));
+            }
+        }
+        (swallow, out)
+    }
+
+    /// A peer's own input was used: send this device's input there.
+    pub fn on_claim(&mut self, peer_id: &str, ctx: &Ctx, now: Instant) -> Vec<Action> {
+        let mut out = Vec::new();
+        let busy = self.remote.is_some()
+            || self.controlled.is_some()
+            || !self.held_buttons.is_empty()
+            || self.used.is_some_and(|t| now.duration_since(t) < BUSY_FOR);
+        if busy || !ctx.shared_control {
+            return out;
+        }
+        if let Some(peer) = ctx.peers.iter().find(|p| p.id == peer_id) {
+            let edge = opposite(peer.edge);
+            self.enter(peer, |seq| WireMessage::Attach { edge, seq }, &mut out);
+            self.tallies.push(Tally::Switch(Method::Touch));
+            // Shows on this screen where its input is going.
+            let (x, y) = ctx.cursor;
+            out.extend(effect(ctx.screens, peer.edge, x, y, false).map(|a| named(a, &peer.name)));
+        }
+        out
+    }
+
+    pub fn remote_peer(&self) -> Option<&str> {
+        self.remote.as_ref().map(|r| r.peer_id.as_str())
+    }
+
+    /// Starts controlling `peer`, telling it where to put the pointer with `message`.
+    fn enter(
+        &mut self,
+        peer: &PeerView,
+        message: impl FnOnce(u32) -> WireMessage,
+        out: &mut Vec<Action>,
+    ) {
+        self.returning = None;
+        self.away = None;
+        self.push = None;
+        self.seq = self.seq.wrapping_add(1);
+        self.remote = Some(Remote {
+            peer_id: peer.id.clone(),
+            seq: self.seq,
+        });
+        self.sent_keys.clear();
+        self.sent_buttons.clear();
+        out.push(Action::ToTarget(peer.id.clone(), message(self.seq)));
+        out.push(Action::Lock(true));
+        out.push(Action::Active(Some(peer.id.clone())));
+        self.tallies.push(Tally::Entered);
+    }
+
+    /// Brings the pointer home. `tell` sends the release to the other device.
+    fn leave(&mut self, tell: bool, out: &mut Vec<Action>) {
+        let Some(remote) = self.remote.take() else {
+            return;
+        };
+        self.sent_keys.clear();
+        self.sent_buttons.clear();
+        if tell {
+            out.push(Action::ToTarget(remote.peer_id, WireMessage::ReleaseAll));
+        }
+        out.push(Action::Lock(false));
+        out.push(Action::Active(None));
+        self.tallies.push(Tally::Left);
+    }
+
+    /// Releases everything that the controlling device was holding here.
+    fn release_injected(&mut self, out: &mut Vec<Action>) {
+        out.extend(self.injected_keys.drain().map(|k| Action::Key(k, 0, false)));
+        out.extend(
+            self.injected_buttons
+                .drain()
+                .map(|b| Action::Button(b, false)),
+        );
+        self.controlled = None;
+    }
+
+    /// Switches to `target` (or the first peer), or comes back if already away.
+    /// The pointer keeps its relative position on screen, with no warp effect.
+    pub fn toggle(&mut self, target: Option<&str>, ctx: &Ctx) -> Vec<Action> {
+        let mut out = Vec::new();
+        if let Some(remote) = &self.remote {
+            self.returning = Some((remote.peer_id.clone(), remote.seq));
+            self.leave(true, &mut out);
+            self.tallies.push(Tally::Switch(Method::Shortcut));
+            return out;
+        }
+        let peer = match target {
+            Some(id) => ctx.peers.iter().find(|p| p.id == id),
+            None => ctx.peers.first(),
+        };
+        if let Some(peer) = peer {
+            self.release_injected(&mut out);
+            let (x, y) = ctx.cursor;
+            if let Some((x_norm, y_norm)) = position_on_screen(ctx.screens, x, y) {
+                let edge = opposite(peer.edge);
+                let message = |seq| WireMessage::PointerEnter {
+                    edge,
+                    x_norm,
+                    y_norm,
+                    seq,
+                };
+                self.enter(peer, message, &mut out);
+                self.tallies.push(Tally::Switch(Method::Shortcut));
+            }
+        }
+        out
+    }
+
+    /// Handles local input. Returns whether to hide it from this device.
+    pub fn on_local(
+        &mut self,
+        event: KvmHookEvent,
+        ctx: &Ctx,
+        now: Instant,
+    ) -> (bool, Vec<Action>) {
+        let mut out = Vec::new();
+        let swallow = match event {
+            KvmHookEvent::PointerMove { x, y, dx, dy } => {
+                self.on_local_move(x, y, dx, dy, ctx, now, &mut out)
+            }
+            KvmHookEvent::Button {
+                button,
+                modifiers,
+                down,
+            } => self.on_local_button(button, modifiers, down, ctx, now, &mut out),
+            KvmHookEvent::Key {
+                hid_usage,
+                modifiers,
+                down,
+            } => self.on_local_key(hid_usage, modifiers, down, ctx, now, &mut out),
+            KvmHookEvent::Wheel { dx, dy } => match &self.remote {
+                Some(remote) => {
+                    out.push(Action::ToTarget(
+                        remote.peer_id.clone(),
+                        WireMessage::Wheel { dx, dy, flags: 1 },
+                    ));
+                    true
+                }
+                None => false,
+            },
+        };
+        (swallow, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_local_move(
+        &mut self,
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+        ctx: &Ctx,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let clamp = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        if let Some(remote) = &self.remote {
+            if dx != 0 || dy != 0 {
+                out.push(Action::ToTarget(
+                    remote.peer_id.clone(),
+                    WireMessage::MouseMoveRel {
+                        dx: clamp(dx),
+                        dy: clamp(dy),
+                    },
+                ));
+            }
+            return true;
+        }
+        if let Some(controlled) = self.controlled.as_ref().filter(|_| !ctx.shared_control) {
+            // Touching this device's own mouse takes the pointer back.
+            if dx.abs() + dy.abs() >= TAKEOVER_DISTANCE {
+                let msg = WireMessage::EdgeLeave {
+                    seq: controlled.seq,
+                    pos_norm: position_on_edge(ctx.screens, controlled.entry_edge, x, y),
+                };
+                out.push(Action::ToController(controlled.peer_id.clone(), msg));
+                self.release_injected(out);
+            }
+            return false;
+        }
+        let Some(peer) = ctx
+            .peers
+            .iter()
+            .find(|p| pushes(ctx.screens, x, y, dx, dy, p.edge))
+        else {
+            self.drop_push();
+            return false;
+        };
+        if !self.pushed_through(dx, dy, peer.edge, now) {
+            return false;
+        }
+        if self.held_buttons.contains(&0) {
+            // Dragging a browser window to the edge hands its page over.
+            if self
+                .last_handoff
+                .is_none_or(|t| now.duration_since(t) >= HANDOFF_COOLDOWN)
+            {
+                self.last_handoff = Some(now);
+                out.push(Action::Handoff);
+            }
+            return false;
+        }
+        if !self.held_buttons.is_empty() {
+            return false;
+        }
+        self.release_injected(out);
+        let edge = opposite(peer.edge);
+        let pos_norm = position_on_edge(ctx.screens, peer.edge, x, y);
+        let message = |seq| WireMessage::EdgeEnter {
+            edge,
+            pos_norm,
+            seq,
+        };
+        self.enter(peer, message, out);
+        self.tallies.push(Tally::Switch(Method::Border));
+        out.extend(effect(ctx.screens, peer.edge, x, y, false));
+        true
+    }
+
+    fn on_local_button(
+        &mut self,
+        button: u8,
+        modifiers: u8,
+        down: bool,
+        ctx: &Ctx,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        self.tap = None;
+        if down {
+            let modifiers = if self.remote.is_some() {
+                self.modifiers
+            } else {
+                modifiers
+            };
+            if self.matcher.evaluate_mouse_down(
+                button,
+                modifiers,
+                now,
+                ctx.window_ms,
+                ctx.primary,
+                ctx.secondary,
+            ) {
+                self.eat_buttons.insert(button);
+                out.extend(self.toggle(None, ctx));
+                return true;
+            }
+            self.held_buttons.insert(button);
+        } else {
+            self.held_buttons.remove(&button);
+            if self.eat_buttons.remove(&button) {
+                return true;
+            }
+        }
+        let Some(remote) = &self.remote else {
+            return false;
+        };
+        let msg = if down {
+            self.sent_buttons.insert(button);
+            self.tallies.push(Tally::Click);
+            WireMessage::MouseDown { button }
+        } else if self.sent_buttons.remove(&button) {
+            WireMessage::MouseUp { button }
+        } else {
+            // Pressed before leaving, so this device must see the release.
+            return false;
+        };
+        out.push(Action::ToTarget(remote.peer_id.clone(), msg));
+        true
+    }
+
+    fn on_local_key(
+        &mut self,
+        hid: u16,
+        modifiers: u8,
+        down: bool,
+        ctx: &Ctx,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let bit = modifier_bit(hid);
+        // While away, the OS may not record swallowed keys, so track them here.
+        let modifiers = if self.remote.is_some() {
+            self.modifiers
+        } else {
+            modifiers
+        };
+        match bit {
+            Some(bit) if down => {
+                self.tap = (modifiers & !bit == 0).then_some(bit);
+                self.modifiers = modifiers | bit;
+            }
+            Some(bit) => {
+                self.modifiers = modifiers & !bit;
+                if self.tap.take() == Some(bit)
+                    && self.matcher.evaluate_modifier_tap(
+                        bit,
+                        now,
+                        ctx.window_ms,
+                        ctx.primary,
+                        ctx.secondary,
+                    )
+                {
+                    // Forward the release first so nothing stays held there.
+                    if let (Some(remote), true) = (&self.remote, self.sent_keys.remove(&hid)) {
+                        out.push(Action::ToTarget(
+                            remote.peer_id.clone(),
+                            WireMessage::KeyUp {
+                                hid_usage: hid,
+                                modifiers: self.modifiers,
+                            },
+                        ));
+                    }
+                    out.extend(self.toggle(None, ctx));
+                    return false;
+                }
+            }
+            None => self.tap = None,
+        }
+        if down && bit.is_none() {
+            if self.remote.is_some()
+                && hid == ESCAPE_HID
+                && modifiers & ESCAPE_MODIFIERS == ESCAPE_MODIFIERS
+            {
+                self.eat_keys.insert(hid);
+                self.leave(true, out);
+                self.tallies.push(Tally::Switch(Method::Shortcut));
+                return true;
+            }
+            let is = |trigger: &SwitchTrigger| {
+                matches!(trigger, SwitchTrigger::KeyCombo { hid_usage, modifiers: wanted, .. }
+                    if *hid_usage == hid && modifiers == *wanted)
+            };
+            let asked = if is(ctx.tab) {
+                Some((Action::SendTab, WireMessage::TabPicker))
+            } else if is(ctx.text) {
+                Some((Action::SendText, WireMessage::TextPicker))
+            } else {
+                None
+            };
+            if let Some((here, there)) = asked {
+                // A held key repeats, and asks once. What is sent comes from
+                // the screen being looked at.
+                if self.eat_keys.insert(hid) {
+                    out.push(match &self.remote {
+                        Some(remote) => Action::ToTarget(remote.peer_id.clone(), there),
+                        None => here,
+                    });
+                }
+                return true;
+            }
+            if self
+                .matcher
+                .evaluate_key_down(hid, modifiers, ctx.primary, ctx.secondary)
+            {
+                self.eat_keys.insert(hid);
+                out.extend(self.toggle(None, ctx));
+                return true;
+            }
+        }
+        if !down && self.eat_keys.remove(&hid) {
+            return true;
+        }
+        let Some(remote) = &self.remote else {
+            return false;
+        };
+        let msg = if down {
+            // A held key repeats, and is one key.
+            if self.sent_keys.insert(hid) {
+                self.tallies.push(Tally::Key);
+            }
+            WireMessage::KeyDown {
+                hid_usage: hid,
+                modifiers: self.modifiers,
+            }
+        } else if self.sent_keys.remove(&hid) {
+            WireMessage::KeyUp {
+                hid_usage: hid,
+                modifiers: self.modifiers,
+            }
+        } else {
+            return false;
+        };
+        out.push(Action::ToTarget(remote.peer_id.clone(), msg));
+        true
+    }
+
+    /// Handles input arriving from a controlling device.
+    pub fn on_controller(
+        &mut self,
+        peer_id: &str,
+        msg: WireMessage,
+        os: (&str, &str),
+        screens: &[Rect],
+        cursor: (i32, i32),
+    ) -> Vec<Action> {
+        let mut out = Vec::new();
+        let (from_os, to_os) = os;
+        // This device has meanwhile taken control the other way.
+        if matches!(msg, WireMessage::Attach { .. }) && self.remote.is_some() {
+            return out;
+        }
+        if let WireMessage::EdgeEnter { edge, seq, .. }
+        | WireMessage::PointerEnter { edge, seq, .. }
+        | WireMessage::Attach { edge, seq } = msg
+        {
+            // Two devices cannot control each other at the same time.
+            self.leave(true, &mut out);
+            self.release_injected(&mut out);
+            self.away = None;
+            self.push = None;
+            self.controlled = Some(Controlled {
+                peer_id: peer_id.to_string(),
+                entry_edge: edge,
+                seq,
+            });
+            match msg {
+                WireMessage::EdgeEnter { pos_norm, .. } => {
+                    let (x, y) = entry_point(screens, edge, pos_norm);
+                    out.push(Action::SetCursor(x, y));
+                    out.extend(effect(screens, edge, x, y, true));
+                }
+                WireMessage::PointerEnter { x_norm, y_norm, .. } => {
+                    if let Some((x, y)) = point_on_screen(screens, cursor, (x_norm, y_norm)) {
+                        out.push(Action::SetCursor(x, y));
+                    }
+                }
+                _ => {}
+            }
+            return out;
+        }
+        let Some(controlled) = self.controlled.as_ref().filter(|c| c.peer_id == peer_id) else {
+            return out;
+        };
+        match msg {
+            WireMessage::MouseMoveRel { dx, dy } => {
+                let (x, y) = cursor;
+                let (edge, seq) = (controlled.entry_edge, controlled.seq);
+                let at_edge = self.injected_buttons.is_empty()
+                    && pushes(screens, x, y, dx.into(), dy.into(), edge);
+                if !at_edge {
+                    self.drop_push();
+                }
+                if at_edge && self.pushed_through(dx.into(), dy.into(), edge, Instant::now()) {
+                    let msg = WireMessage::EdgeLeave {
+                        seq,
+                        pos_norm: position_on_edge(screens, edge, x, y),
+                    };
+                    out.push(Action::ToController(peer_id.to_string(), msg));
+                    self.release_injected(&mut out);
+                    self.away = Some(peer_id.to_string());
+                    out.extend(effect(screens, edge, x, y, false));
+                } else {
+                    out.push(Action::Move(dx, dy));
+                }
+            }
+            WireMessage::MouseDown { button } => {
+                self.injected_buttons.insert(button);
+                out.push(Action::Button(button, true));
+            }
+            WireMessage::MouseUp { button } => {
+                self.injected_buttons.remove(&button);
+                out.push(Action::Button(button, false));
+            }
+            WireMessage::Wheel { dx, dy, .. } => out.push(Action::Wheel(dx, dy)),
+            WireMessage::KeyDown {
+                hid_usage,
+                modifiers,
+            } => {
+                let (hid, modifiers) = translate_key(hid_usage, modifiers, from_os, to_os);
+                self.injected_keys.insert(hid);
+                out.push(Action::Key(hid, modifiers, true));
+            }
+            WireMessage::KeyUp {
+                hid_usage,
+                modifiers,
+            } => {
+                let (hid, modifiers) = translate_key(hid_usage, modifiers, from_os, to_os);
+                self.injected_keys.remove(&hid);
+                out.push(Action::Key(hid, modifiers, false));
+            }
+            WireMessage::MouseMoveAbs { x_norm, y_norm } => {
+                out.push(Action::MoveTo(x_norm, y_norm))
+            }
+            WireMessage::TextInput { text } => out.push(Action::Text(text)),
+            WireMessage::ReleaseAll => {
+                if let Some((x_norm, y_norm)) = position_on_screen(screens, cursor.0, cursor.1) {
+                    let msg = WireMessage::PointerAt {
+                        seq: controlled.seq,
+                        x_norm,
+                        y_norm,
+                    };
+                    out.push(Action::ToController(peer_id.to_string(), msg));
+                }
+                self.release_injected(&mut out);
+                self.away = Some(peer_id.to_string());
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// The controlled device reports that the pointer crossed back.
+    pub fn on_return(&mut self, peer_id: &str, seq: u32, pos: u16, ctx: &Ctx) -> Vec<Action> {
+        let mut out = Vec::new();
+        let current = self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.peer_id == peer_id && r.seq == seq);
+        if !current {
+            return out;
+        }
+        self.leave(false, &mut out);
+        self.tallies.push(Tally::Switch(Method::Border));
+        if let Some(peer) = ctx.peers.iter().find(|p| p.id == peer_id) {
+            let (x, y) = entry_point(ctx.screens, peer.edge, pos);
+            out.push(Action::SetCursor(x, y));
+            out.extend(effect(ctx.screens, peer.edge, x, y, true));
+        }
+        out
+    }
+
+    /// After a jump back, moves the pointer to where it was on the other device.
+    pub fn on_pointer_at(
+        &mut self,
+        peer_id: &str,
+        seq: u32,
+        pos: (u16, u16),
+        ctx: &Ctx,
+    ) -> Vec<Action> {
+        let expected = self
+            .returning
+            .as_ref()
+            .is_some_and(|(id, s)| id == peer_id && *s == seq);
+        if !expected {
+            return Vec::new();
+        }
+        self.returning = None;
+        point_on_screen(ctx.screens, ctx.cursor, pos)
+            .map(|(x, y)| Action::SetCursor(x, y))
+            .into_iter()
+            .collect()
+    }
+
+    /// Brings the pointer home when the connection used to control fails.
+    pub fn abandon(&mut self, peer_id: &str) -> Vec<Action> {
+        let mut out = Vec::new();
+        if self.away.as_deref() == Some(peer_id) {
+            self.away = None;
+        }
+        if self.remote_peer() == Some(peer_id) {
+            self.leave(false, &mut out);
+        }
+        out
+    }
+
+    /// Frees the pointer and every held input when a link goes away.
+    pub fn on_link_lost(&mut self, peer_id: &str) -> Vec<Action> {
+        let mut out = self.abandon(peer_id);
+        if self
+            .controlled
+            .as_ref()
+            .is_some_and(|c| c.peer_id == peer_id)
+        {
+            self.release_injected(&mut out);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREEN: [Rect; 1] = [Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+    }];
+    const OFF: SwitchTrigger = SwitchTrigger::Disabled;
+    const TAB: SwitchTrigger = SwitchTrigger::KeyCombo {
+        hid_usage: 0x17,
+        modifiers: 5,
+        double_tap: false,
+    };
+
+    fn peer(edge: ScreenEdge) -> [PeerView; 1] {
+        [PeerView {
+            id: "peer-1".into(),
+            edge,
+            name: "Other".into(),
+        }]
+    }
+
+    fn ctx<'a>(peers: &'a [PeerView]) -> Ctx<'a> {
+        Ctx {
+            screens: &SCREEN,
+            peers,
+            primary: &OFF,
+            secondary: &OFF,
+            tab: &TAB,
+            text: &OFF,
+            window_ms: 320,
+            cursor: (960, 540),
+            shared_control: true,
+        }
+    }
+
+    fn sent(actions: &[Action]) -> Vec<WireMessage> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::ToTarget(_, m) | Action::ToController(_, m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn moved(x: i32, dx: i32) -> KvmHookEvent {
+        KvmHookEvent::PointerMove {
+            x,
+            y: 540,
+            dx,
+            dy: 0,
+        }
+    }
+
+    #[test]
+    fn a_touch_on_the_border_does_not_cross_until_it_is_pushed() {
+        let right = peer(ScreenEdge::Right);
+        let mut kvm = Kvm {
+            resistance: Resistance {
+                distance: 100,
+                hold: Duration::from_millis(200),
+            },
+            ..Kvm::default()
+        };
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // One hard flick, then a pause: the push starts over.
+        assert!(!kvm.on_local(moved(1919, 500), &ctx(&right), at(0)).0);
+        assert!(!kvm.on_local(moved(1919, 60), &ctx(&right), at(600)).0);
+        assert!(!kvm.on_local(moved(1919, 60), &ctx(&right), at(700)).0);
+        assert!(kvm.on_local(moved(1919, 1), &ctx(&right), at(800)).0);
+    }
+
+    #[test]
+    fn using_the_device_the_pointer_left_brings_the_input_there() {
+        let right = peer(ScreenEdge::Right);
+        let left = peer(ScreenEdge::Left);
+        let (mut mac, mut pc) = (Kvm::default(), Kvm::default());
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let key = KvmHookEvent::Key {
+            hid_usage: 0x04,
+            modifiers: 0,
+            down: true,
+        };
+        let claims = |actions: &[Action]| sent(actions).contains(&WireMessage::Claim);
+
+        // Devices that never shared the pointer stay independent.
+        assert!(!claims(&pc.on_hook(key, &ctx(&left), at(0)).1));
+
+        // The Mac goes to the PC and comes back.
+        let out = mac.on_local(moved(1919, 40), &ctx(&right), at(10)).1;
+        let enter = sent(&out)[0].clone();
+        pc.on_controller("peer-1", enter, ("macos", "windows"), &SCREEN, (0, 0));
+        pc.on_controller(
+            "peer-1",
+            WireMessage::ReleaseAll,
+            ("macos", "windows"),
+            &SCREEN,
+            (0, 0),
+        );
+        mac.toggle(None, &ctx(&right));
+
+        // A nudge is not enough; a key press is.
+        assert!(!claims(&pc.on_hook(moved(900, 5), &ctx(&left), at(3000)).1));
+        assert!(claims(&pc.on_hook(key, &ctx(&left), at(4000)).1));
+
+        let out = mac.on_claim("peer-1", &ctx(&right), at(4010));
+        assert_eq!(mac.remote_peer(), Some("peer-1"));
+        let attach = sent(&out)[0].clone();
+        assert!(matches!(attach, WireMessage::Attach { .. }));
+        let there = pc.on_controller("peer-1", attach, ("macos", "windows"), &SCREEN, (5, 5));
+        assert!(there.is_empty(), "the pointer stays where it is");
+        assert!(mac.on_local(key, &ctx(&right), at(4020)).0);
+    }
+
+    #[test]
+    fn switches_keys_and_stopped_touches_are_tallied() {
+        let right = peer(ScreenEdge::Right);
+        let mut kvm = Kvm {
+            resistance: Resistance {
+                distance: 100,
+                hold: Duration::ZERO,
+            },
+            ..Kvm::default()
+        };
+        let now = Instant::now();
+        kvm.on_local(moved(1919, 20), &ctx(&right), now);
+        kvm.on_local(moved(900, -20), &ctx(&right), now);
+        assert_eq!(kvm.tallies, [Tally::Blocked]);
+
+        kvm.tallies.clear();
+        kvm.on_local(moved(1919, 200), &ctx(&right), now);
+        let key = KvmHookEvent::Key {
+            hid_usage: 0x04,
+            modifiers: 0,
+            down: true,
+        };
+        kvm.on_local(key, &ctx(&right), now);
+        kvm.on_local(key, &ctx(&right), now);
+        kvm.toggle(None, &ctx(&right));
+        assert_eq!(
+            kvm.tallies,
+            [
+                Tally::Entered,
+                Tally::Switch(Method::Border),
+                Tally::Key,
+                Tally::Left,
+                Tally::Switch(Method::Shortcut),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_send_tab_shortcut_asks_on_the_screen_being_looked_at() {
+        let right = peer(ScreenEdge::Right);
+        let mut kvm = Kvm::default();
+        let now = Instant::now();
+        let t = |modifiers, down| KvmHookEvent::Key {
+            hid_usage: 0x17,
+            modifiers,
+            down,
+        };
+        // Without its modifiers it is an ordinary letter.
+        assert!(!kvm.on_local(t(0, true), &ctx(&right), now).0);
+
+        let (swallow, out) = kvm.on_local(t(5, true), &ctx(&right), now);
+        assert!(swallow && out == [Action::SendTab]);
+        // Held down, it asks once.
+        let (swallow, out) = kvm.on_local(t(5, true), &ctx(&right), now);
+        assert!(swallow && out.is_empty());
+        assert!(kvm.on_local(t(5, false), &ctx(&right), now).0);
+
+        // On the other device, that one is asked.
+        kvm.toggle(None, &ctx(&right));
+        for (hid_usage, modifiers) in [(0xE0, 1), (0xE2, 5)] {
+            let held = KvmHookEvent::Key {
+                hid_usage,
+                modifiers,
+                down: true,
+            };
+            kvm.on_local(held, &ctx(&right), now);
+        }
+        let out = kvm.on_local(t(5, true), &ctx(&right), now).1;
+        assert_eq!(sent(&out), [WireMessage::TabPicker]);
+    }
+
+    #[test]
+    fn a_shortcut_needs_exactly_its_modifiers() {
+        let right = peer(ScreenEdge::Right);
+        let mut kvm = Kvm::default();
+        let extra = KvmHookEvent::Key {
+            hid_usage: 0x17,
+            modifiers: 7,
+            down: true,
+        };
+        let (swallow, out) = kvm.on_local(extra, &ctx(&right), Instant::now());
+        assert!(!swallow && out.is_empty());
+    }
+
+    #[test]
+    fn a_device_in_use_refuses_a_claim() {
+        let right = peer(ScreenEdge::Right);
+        let mut mac = Kvm::default();
+        let now = Instant::now();
+        let key = KvmHookEvent::Key {
+            hid_usage: 0x04,
+            modifiers: 0,
+            down: true,
+        };
+        mac.on_hook(key, &ctx(&right), now);
+        assert!(mac.on_claim("peer-1", &ctx(&right), now).is_empty());
+        let later = now + Duration::from_secs(2);
+        assert!(!mac.on_claim("peer-1", &ctx(&right), later).is_empty());
+    }
+
+    #[test]
+    fn pointer_crosses_to_the_other_device_and_back() {
+        let right = peer(ScreenEdge::Right);
+        let (mut source, mut target) = (Kvm::default(), Kvm::default());
+        let push = KvmHookEvent::PointerMove {
+            x: 1919,
+            y: 540,
+            dx: 4,
+            dy: 0,
+        };
+        let (swallow, actions) = source.on_local(push, &ctx(&right), Instant::now());
+        assert!(swallow);
+        assert_eq!(source.remote_peer(), Some("peer-1"));
+        let enter = sent(&actions).remove(0);
+        assert!(matches!(
+            enter,
+            WireMessage::EdgeEnter {
+                edge: ScreenEdge::Left,
+                ..
+            }
+        ));
+
+        let os = ("windows", "macos");
+        let arrived = target.on_controller("me", enter, os, &SCREEN, (0, 0));
+        assert!(arrived
+            .iter()
+            .any(|a| matches!(a, Action::SetCursor(3, 539 | 540))));
+        assert!(arrived
+            .iter()
+            .any(|a| matches!(a, Action::Effect(e) if e.entering)));
+
+        // Moving on stays there; pushing past the entry edge comes back.
+        let onward = WireMessage::MouseMoveRel { dx: 5, dy: 0 };
+        assert_eq!(
+            target.on_controller("me", onward, os, &SCREEN, (3, 540)),
+            vec![Action::Move(5, 0)]
+        );
+        let back = WireMessage::MouseMoveRel { dx: -5, dy: 0 };
+        let actions = target.on_controller("me", back, os, &SCREEN, (0, 540));
+        let WireMessage::EdgeLeave { seq, pos_norm } = sent(&actions).remove(0) else {
+            panic!("expected EdgeLeave");
+        };
+
+        let actions = source.on_return("peer-1", seq, pos_norm, &ctx(&right));
+        assert_eq!(source.remote_peer(), None);
+        assert!(actions.contains(&Action::Lock(false)));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, Action::SetCursor(1916, 539 | 540))));
+    }
+
+    #[test]
+    fn inner_monitor_borders_do_not_switch() {
+        let screens = [
+            SCREEN[0],
+            Rect {
+                x: 1920,
+                y: 0,
+                w: 1280,
+                h: 720,
+            },
+        ];
+        let edge = ScreenEdge::Right;
+        assert!(!pushes(&screens, 1919, 300, 5, 0, edge));
+        assert!(pushes(&screens, 1919, 900, 5, 0, edge));
+        assert!(pushes(&screens, 3199, 300, 5, 0, edge));
+    }
+
+    #[test]
+    fn both_devices_share_control_while_one_is_switched_over() {
+        let left = peer(ScreenEdge::Left);
+        let mut target = Kvm::default();
+        let os = ("macos", "windows");
+        let enter = WireMessage::EdgeEnter {
+            edge: ScreenEdge::Left,
+            pos_norm: 0,
+            seq: 1,
+        };
+        target.on_controller("peer-1", enter, os, &SCREEN, (0, 0));
+
+        // Using this device's own mouse leaves the other one in control.
+        let nudge = KvmHookEvent::PointerMove {
+            x: 900,
+            y: 500,
+            dx: 40,
+            dy: 8,
+        };
+        let (swallow, actions) = target.on_local(nudge, &ctx(&left), Instant::now());
+        assert!(!swallow && actions.is_empty());
+        let key = WireMessage::KeyDown {
+            hid_usage: 0x04,
+            modifiers: 0,
+        };
+        assert_eq!(
+            target.on_controller("peer-1", key, os, &SCREEN, (900, 500)),
+            vec![Action::Key(0x04, 0, true)]
+        );
+
+        // Pushing that mouse past the shared edge crosses to the other device.
+        let push = KvmHookEvent::PointerMove {
+            x: 0,
+            y: 500,
+            dx: -5,
+            dy: 0,
+        };
+        let (swallow, actions) = target.on_local(push, &ctx(&left), Instant::now());
+        assert!(swallow);
+        assert_eq!(target.remote_peer(), Some("peer-1"));
+        assert!(actions.contains(&Action::Key(0x04, 0, false)));
+        assert!(matches!(sent(&actions)[0], WireMessage::EdgeEnter { .. }));
+    }
+
+    #[test]
+    fn without_shared_control_the_local_mouse_takes_the_pointer_back() {
+        let left = peer(ScreenEdge::Left);
+        let mut target = Kvm::default();
+        let enter = WireMessage::EdgeEnter {
+            edge: ScreenEdge::Left,
+            pos_norm: 0,
+            seq: 7,
+        };
+        target.on_controller("peer-1", enter, ("macos", "windows"), &SCREEN, (0, 0));
+        let nudge = KvmHookEvent::PointerMove {
+            x: 900,
+            y: 500,
+            dx: 40,
+            dy: 8,
+        };
+        let alone = Ctx {
+            shared_control: false,
+            ..ctx(&left)
+        };
+        let (_, actions) = target.on_local(nudge, &alone, Instant::now());
+        assert!(matches!(
+            sent(&actions)[0],
+            WireMessage::EdgeLeave { seq: 7, .. }
+        ));
+    }
+
+    #[test]
+    fn jumping_keeps_the_position_on_screen_without_effects() {
+        const LARGE: [Rect; 1] = [Rect {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        }];
+        let right = peer(ScreenEdge::Right);
+        let (mut source, mut target) = (Kvm::default(), Kvm::default());
+        let os = ("macos", "windows");
+        let no_effect =
+            |actions: &[Action]| !actions.iter().any(|a| matches!(a, Action::Effect(_)));
+
+        // From the centre of one screen to the centre of the other.
+        let actions = source.toggle(None, &ctx(&right));
+        assert!(no_effect(&actions));
+        let enter = sent(&actions).remove(0);
+        let arrived = target.on_controller("me", enter, os, &LARGE, (0, 0));
+        assert_eq!(arrived, vec![Action::SetCursor(1280, 720)]);
+
+        // Jumping back brings the pointer to where it ended up over there.
+        let release = sent(&source.toggle(None, &ctx(&right))).remove(0);
+        let actions = target.on_controller("me", release, os, &LARGE, (640, 360));
+        let WireMessage::PointerAt {
+            seq,
+            x_norm,
+            y_norm,
+        } = sent(&actions).remove(0)
+        else {
+            panic!("expected PointerAt");
+        };
+        let back = source.on_pointer_at("peer-1", seq, (x_norm, y_norm), &ctx(&right));
+        assert!(no_effect(&back));
+        assert_eq!(back, vec![Action::SetCursor(480, 270)]);
+        // A repeated report is ignored.
+        assert!(source
+            .on_pointer_at("peer-1", seq, (x_norm, y_norm), &ctx(&right))
+            .is_empty());
+    }
+
+    #[test]
+    fn leaving_releases_keys_held_on_the_other_device() {
+        let right = peer(ScreenEdge::Right);
+        let mut source = Kvm::default();
+        source.toggle(None, &ctx(&right));
+        let key = |down| KvmHookEvent::Key {
+            hid_usage: 0x04,
+            modifiers: 0,
+            down,
+        };
+        assert!(source.on_local(key(true), &ctx(&right), Instant::now()).0);
+        let actions = source.toggle(None, &ctx(&right));
+        assert!(sent(&actions).contains(&WireMessage::ReleaseAll));
+        // The release now belongs to this device.
+        assert!(!source.on_local(key(false), &ctx(&right), Instant::now()).0);
+
+        let mut target = Kvm::default();
+        let os = ("windows", "windows");
+        let enter = WireMessage::EdgeEnter {
+            edge: ScreenEdge::Left,
+            pos_norm: 0,
+            seq: 1,
+        };
+        target.on_controller("me", enter, os, &SCREEN, (0, 0));
+        let down = WireMessage::KeyDown {
+            hid_usage: 0xE1,
+            modifiers: 0,
+        };
+        target.on_controller("me", down, os, &SCREEN, (9, 9));
+        assert_eq!(target.on_link_lost("me"), vec![Action::Key(0xE1, 0, false)]);
+    }
+
+    #[test]
+    fn command_and_control_swap_between_systems() {
+        assert_eq!(translate_key(0xE3, 8, "macos", "windows"), (0xE0, 1));
+        assert_eq!(translate_key(0xE0, 1, "windows", "macos"), (0xE3, 8));
+        assert_eq!(translate_key(0x06, 8, "macos", "macos"), (0x06, 8));
+    }
+}

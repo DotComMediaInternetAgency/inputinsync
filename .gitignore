@@ -1,0 +1,19 @@
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+target/
+src-tauri/target/
+*.tsbuildinfo
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Environment & Local Secrets
+.env
+.env.*
+*.log
