@@ -179,6 +179,8 @@ env.CARGO_ENCODED_RUSTFLAGS = `--remap-path-prefix=${homedir()}=/build`;
 const out = mkdtempSync(join(tmpdir(), "inputinsync-release-"));
 const config = join(out, "updater.json");
 writeFileSync(config, JSON.stringify({ bundle: { createUpdaterArtifacts: true } }));
+// Cargo can reuse an app compiled with an older configuration or interface.
+run("cargo", ["clean", "--release", "-p", "inputinsync"], { cwd: source });
 run(
   "npx",
   ["tauri", "build", "--bundles", windows ? "nsis" : "app,dmg", "--config", config],
@@ -187,6 +189,13 @@ run(
 
 const bundle = join(source, "target", "release", "bundle");
 const short = arch === "aarch64" ? "aarch64" : "x64";
+// Installed apps trust only the key compiled into them, so check it before publishing.
+const binary = windows
+  ? join(source, "target", "release", "inputinsync.exe")
+  : join(bundle, "macos", "InputInSync.app", "Contents", "MacOS", "inputinsync");
+if (!readFileSync(binary).includes(conf.plugins.updater.pubkey)) {
+  fail("the built app does not contain the current update key; nothing was published.");
+}
 let update; // The file installed apps download.
 const files = [];
 if (windows) {
