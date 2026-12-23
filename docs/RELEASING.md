@@ -34,6 +34,10 @@ commits, tags `vX.Y.Z`, pushes, builds this computer's installer and publishes i
 update feed. It builds from a copy in a shared folder (`/Users/Shared/inputinsync-build` or
 `C:\\Users\\Public\\inputinsync-build`) so that the app does not record a personal folder name.
 
+The release build turns off any compiler cache (`RUSTC_WRAPPER`): a cache can return an app with an
+old update key or interface built in. The script also refuses to publish a build without the current
+key.
+
 **Both platforms.** Release on one computer, then pull and run the script on the other: it sees
 the published version lacks its installer and adds it to the same release and feed. The second
 computer needs the same update key and `gh` signed in.

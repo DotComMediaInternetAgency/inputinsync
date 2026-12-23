@@ -176,6 +176,9 @@ if (!windows) env.APPLE_SIGNING_IDENTITY = signingIdentity;
 env.TAURI_SIGNING_PRIVATE_KEY ??= keyFile;
 env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = passphrase;
 env.CARGO_ENCODED_RUSTFLAGS = `--remap-path-prefix=${homedir()}=/build`;
+// A compiler cache such as sccache does not see the configuration and interface
+// files built into the app, and can hand back a stale one.
+env.RUSTC_WRAPPER = "";
 const out = mkdtempSync(join(tmpdir(), "inputinsync-release-"));
 const config = join(out, "updater.json");
 writeFileSync(config, JSON.stringify({ bundle: { createUpdaterArtifacts: true } }));
