@@ -6,7 +6,8 @@
   the current version.
 - A bump is always `+0.0.1` (for example `0.1.0` → `0.1.1`). Anything larger happens only when
   the owner names the version.
-- A released version is never released again or overwritten; the next release needs a bump.
+- A released version is not released again or overwritten, unless the owner explicitly asks to
+  replace it; otherwise the next release needs a bump.
 - Ask before bumping. An agent asks the owner in chat; the script asks in the terminal.
 
 The version lives in `package.json`, `package-lock.json`, `Cargo.toml` (workspace), `Cargo.lock`
