@@ -2,7 +2,7 @@
 
 This document covers all macOS-specific APIs, permissions, and behaviors for **InputInSync** (targeting **macOS 12.3+**, Apple Silicon & Intel).
 
-Relative KVM mouse input is scaled by the main display's native pixel-to-point ratio. This preserves pointer speed on Retina displays while keeping standard-density displays at 1×.
+Relative KVM mouse input is applied as points, one per unit of movement, on Retina and standard displays alike; the per-peer pointer speed is applied by the core first. macOS applies posted events late, so the driver trusts the position it last set for 100 ms, or until this Mac's own mouse moves. "Natural scrolling" is read from `com.apple.swipescrolldirection` (on when unset) to honour the per-peer scroll direction.
 
 ---
 
@@ -12,7 +12,8 @@ Relative KVM mouse input is scaled by the main display's native pixel-to-point r
   - Uses monochrome template icon (`tray-template.png`, `icon_templated`) with live `Pointer on this Mac`, `Left`/`Right` edge jump items, `Switch Shortcut` preset submenu, `Launch at Login`, `Pair List & Hub...`, **`Settings...` (`⌘,`)**, `Permission Guide...`, `Copy Mobile Share Link`, `Rotate Mobile QR Token`, `Check for Updates...`, `About`, and `Quit ⌘Q`.
   - Sets the native macOS Application Menu (`InputInSync → About InputInSync`, **`Settings… ⌘,`**, `Hide InputInSync`, `Quit InputInSync ⌘Q`) so `⌘,` opens the unified Settings window consistently.
   - Window `CloseRequested` hides to the Menu Bar rather than quitting background KVM & Mobile services.
-  - Menu bar restore actions (`Pair List & Hub...`, Settings, and Permission Guide) go through the shared restore helper. It unhides the app, then unminimizes, shows, and focuses the target window. Dock/app reopen events choose a suitable window and use the same helper. Failed operations and missing window labels are written to stderr instead of being silently ignored.
+  - When the main, Settings, and Permission Guide windows are all hidden, the app hides its Dock icon while leaving the Menu Bar item and KVM & Mobile services active. The native **Hide InputInSync** command also hides the Dock icon. Auxiliary tab and warp windows do not keep the Dock icon visible.
+  - Menu bar restore actions (`Pair List & Hub...`, Settings, and Permission Guide), Dock/app reopen events, and second launches use the shared restore helper. It restores Dock visibility, unhides the app, then unminimizes, shows, and focuses the target window. Failed operations and missing window labels are written to stderr instead of being silently ignored.
 - **Launch at Login**:
   - Writes/removes `~/Library/LaunchAgents/com.inputinsync.app.plist` when toggled from the Menu Bar or Hub footer.
 - **Canonical Install Destination**:

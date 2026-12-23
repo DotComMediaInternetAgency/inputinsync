@@ -27,7 +27,8 @@ This repository follows these guidelines and the engineering contract in [`docs/
 - Keep `docs/assets/screenshots/` current with sample data only. Logos, concepts and other marketing art are kept outside the repository.
 - Follow [`docs/STANDARDS.md`](docs/STANDARDS.md) for:
   - Cross-platform `PlatformDriver` parity (`crates/inputinsync-platform/src/macos.rs` & `windows.rs` symmetric HID keymaps, `set_cursor_locked`, and `tailscale_peers`). While another device controls the pointer, prevent local cursor movement from tracking remote motion; Windows parks it and consumes local events, while macOS hides and re-parks it when needed. Restore it in a balanced way on unlock.
-  - macOS relative pointer deltas must account for Retina pixel-to-point scale to preserve speed.
+  - One unit of relative movement is one macOS point; do not rescale it in the driver. Because macOS applies posted events late, the driver trusts the position it last set for 100 ms, until this device's own mouse moves.
+  - Pointer and scroll preferences are per peer, applied by the controlled computer in `kvm.rs`, and never change system settings. See "Pointer and scrolling" in `docs/DEVELOPER_INSTRUCTIONS.md`.
   - Zero mock or hardcoded synthetic peers (`CoreEngine` and `src/App.tsx` must reflect only live discovered, manually probed, or persisted paired peers).
   - Backward-compatible serialization (`Option<T>` / `#[serde(default)]` on `PersistedConfig` and `PeerDevice`).
   - Windows clipboard polling and writes use the native clipboard API; do not add recurring shell subprocesses for clipboard access.
@@ -40,6 +41,7 @@ This repository follows these guidelines and the engineering contract in [`docs/
   - Mobile screen mirroring uses changed JPEG frames and separate pointer messages over the authenticated WebSocket. Keep capture in `PlatformDriver`, with ScreenCaptureKit on macOS and GDI on Windows, and use frame acknowledgements to bound in-flight images. Do not describe WebRTC or hardware video encoding as implemented.
   - macOS permissions are tracked separately for Accessibility, Input Monitoring, and Screen Recording. Screen Recording gates capture; Input Monitoring is needed for global keyboard capture.
   - On macOS, restore flows must unhide the application before showing the target window; Dock/app reopen events must use the shared restore path.
+  - On macOS, hide the Dock icon when all primary windows are hidden while keeping the Menu Bar item and background services active. Restore Dock visibility before any app window is restored; the native Hide command follows the same background behavior.
   - Unified Stitch warm-charcoal & amber Tailwind tokens (`tailwind.config.js`), offline-first app icons (`brand/symbol/` & `src-tauri/icons/`), and protocol compatibility (`crates/inputinsync-protocol`).
   - Desktop network/statistics tabs and transport selectors use bundled `lucide-react` icons; labels must remain visible and icon/color must not be the only state cue. Peer Connect uses the success/plug treatment, Disconnect uses the danger/unplug treatment, and pairing wait state includes a spinner and text. The paired primary peer's disconnected Arrange Displays canvas is dimmed, desaturated, covered by a **Run app or connect device** overlay, and its controls are disabled until reconnect.
 

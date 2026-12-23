@@ -262,6 +262,11 @@ pub trait PlatformDriver: Send + Sync {
     fn host_os(&self) -> &'static str;
     fn hostname(&self) -> String;
     fn display_resolution(&self) -> String;
+    /// Whether this computer scrolls "naturally": content follows the fingers,
+    /// the reverse of the traditional mouse wheel.
+    fn natural_scrolling(&self) -> bool {
+        false
+    }
     fn list_lan_ips(&self) -> Vec<String>;
     fn tailscale_address(&self) -> Option<String>;
     fn tailscale_peers(&self) -> Vec<TailnetPeer>;

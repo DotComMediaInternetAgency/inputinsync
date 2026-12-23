@@ -56,6 +56,7 @@ Both macOS and Windows render the exact same React/TypeScript layout inside a co
 4. **Footer Bar**:
    - Version (`v0.1.0`), **`Remote unlock`**, and **`Launch at login`** / **`Run at startup`** controls.
    - Settings also exposes **Shared keyboard and mouse** (default on): deliberate local use of the computer the pointer left moves control there. Off, claims are disabled and moving the controlled computer's mouse takes control back.
+   - **Pointer and Scrolling**: a **Match pointer speed** switch, then one group per paired computer (**From _name_**) with selects for pointer speed, scroll direction and scroll speed. A 25–400% slider appears only for a value set here, and saves when released. Share-only pairings are not listed.
    - **Edge failsafe** select (`Off`: `0 px / 0 ms`; `Light`: `40 px / 80 ms`; `Medium`: `120 px / 180 ms`; `Firm`: `300 px / 400 ms`). It affects edge pushes in both directions; explicit switches bypass it.
    - **Warp sound volume** slider (`0–100%`, steps of 10, disabled while the sound is off). The slider saves on pointer release or keyboard key release.
    - **Handover notice**: when a computer gives its input away, the edge animation carries an `Input → <device>` pill for about two seconds.
@@ -75,7 +76,7 @@ Both platforms expose an identical **quick-control surface** from the OS status 
 | :--- | :--- | :--- |
 | **Icon State** | Monochrome `44×44` template icon (`tray-template.png` via `icon_templated`, derived from `brand/symbol/inputinsync-symbol-dark.png`) | Color `44×44` Device Bridge symbol (`tray-windows.png` derived from `brand/symbol/inputinsync-symbol-dark.png`) |
 | **Menu Structure** | • `Pointer on this Mac` (or active peer)<br>• `Left:` / `Right:` live edge device slots (click to jump)<br>• `Switch Shortcut` submenu (8 curated presets: `Double Middle Click`, `Middle Click`, `⌘/Ctrl + Middle Click`, `Side Button 4/5`, `Ctrl+Alt+S`, `Double-Tap Option/Alt`, `Disabled`)<br>• `Launch at Login` (checkable)<br>• `Pair List & Hub...` / `Settings... ⌘,` / `Permission Guide...`<br>• `Copy Mobile Share Link` / `Rotate QR`<br>• `Check for Updates...` / `About` / `Quit ⌘Q`<br>• *(Plus native macOS Application Menu `InputInSync → Settings… ⌘,`)* | • `Pointer on this PC` (or active peer)<br>• `Left:` / `Right:` live edge device slots (click to jump)<br>• `Switch Shortcut` submenu (matching presets)<br>• `Launch at Login` (checkable)<br>• `Pair List & Hub...` / `Settings... Ctrl+,` / `Permission Guide...`<br>• `Copy Mobile Share Link` / `Rotate QR`<br>• `Check for Updates...` / `About` / `Quit` |
-| **Close-to-Tray** | Closing main window hides to Menu Bar while keeping KVM & Mobile servers active; restore runs unminimize → show → focus | Closing main window hides to System Tray while keeping KVM & Mobile servers active; restore runs unminimize → show → focus |
+| **Close-to-Tray** | Closing the last primary window hides the Dock icon and leaves the Menu Bar item, KVM & Mobile servers active; restore brings the Dock icon back before unminimize → show → focus | Closing main window hides to System Tray while keeping KVM & Mobile servers active; restore runs unminimize → show → focus |
 
 ---
 

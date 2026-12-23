@@ -117,6 +117,31 @@ pub struct PeerDevice {
     /// Paired for tabs and text only: never controlled or controlling.
     #[serde(default)]
     pub share_only: bool,
+    /// Pointer speed, in percent, while this peer controls this device.
+    /// `None` chooses it from the two screen sizes.
+    #[serde(default)]
+    pub pointer_speed: Option<u16>,
+    /// Scroll in this device's direction, not the controlling peer's.
+    #[serde(default)]
+    pub scroll_local_direction: bool,
+    /// Scroll speed, in percent, set here; `None` scrolls as far as the peer sent.
+    #[serde(default)]
+    pub scroll_speed: Option<u16>,
+}
+
+/// Limits of a pointer speed chosen by hand, in percent.
+const POINTER_SPEED: std::ops::RangeInclusive<u16> = 25..=400;
+
+/// The speed that lets a mouse cross this screen with no more travel than it
+/// takes to cross its own. Never slows the pointer down.
+fn automatic_pointer_speed(local: &str, peer: &str) -> u16 {
+    let width = |resolution: &str| resolution.split('×').next()?.trim().parse::<u32>().ok();
+    match (width(local), width(peer)) {
+        (Some(local), Some(peer)) if peer > 0 => {
+            (local.saturating_mul(100) / peer).clamp(100, u32::from(*POINTER_SPEED.end())) as u16
+        }
+        _ => 100,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +205,9 @@ pub struct HubSnapshot {
     pub edge_resistance: EdgeResistance,
     /// Loudness of the warp sound, `0..=100`.
     pub warp_volume: u8,
+    pub match_pointer_speed: bool,
+    /// What Automatic currently means for each peer, in percent.
+    pub automatic_pointer_speeds: HashMap<String, u16>,
     pub tab_send: TabSettings,
     pub updates: UpdateSettings,
     pub permissions: PermissionsStatus,
@@ -218,6 +246,8 @@ struct PersistedConfig {
     edge_resistance: Option<EdgeResistance>,
     #[serde(default)]
     warp_volume: Option<u8>,
+    #[serde(default)]
+    match_pointer_speed: Option<bool>,
     #[serde(default)]
     tab_send: TabSettings,
     #[serde(default)]
@@ -475,6 +505,8 @@ impl CoreEngine {
             shared_control: cfg.shared_control.unwrap_or(true),
             edge_resistance: cfg.edge_resistance.unwrap_or_default(),
             warp_volume: cfg.warp_volume.unwrap_or(100).min(100),
+            match_pointer_speed: cfg.match_pointer_speed.unwrap_or(true),
+            automatic_pointer_speeds: HashMap::new(),
             tab_send: cfg.tab_send,
             updates: cfg.updates,
             permissions,
@@ -547,6 +579,7 @@ impl CoreEngine {
             shared_control: Some(s.shared_control),
             edge_resistance: Some(s.edge_resistance),
             warp_volume: Some(s.warp_volume),
+            match_pointer_speed: Some(s.match_pointer_speed),
             tab_send: s.tab_send.clone(),
             updates: s.updates,
             peers: s.peers.iter().filter(|p| p.paired).cloned().collect(),
@@ -563,6 +596,14 @@ impl CoreEngine {
         let mut s = self.state.write().unwrap();
         s.permissions = perms;
         s.tailscale_running = !s.tailscale_address.is_empty();
+        s.automatic_pointer_speeds = s
+            .peers
+            .iter()
+            .map(|p| {
+                let speed = automatic_pointer_speed(&s.local_resolution, &p.resolution);
+                (p.id.clone(), speed)
+            })
+            .collect();
         let unanswered = self.unanswered.read().unwrap();
         s.tailnet_devices = self
             .tailscale_peers
@@ -1038,6 +1079,7 @@ impl CoreEngine {
         shared_control: Option<bool>,
         edge_resistance: Option<EdgeResistance>,
         warp_volume: Option<u8>,
+        match_pointer_speed: Option<bool>,
     ) -> HubSnapshot {
         // Tests must not rewrite the real login item.
         if cfg!(not(test)) {
@@ -1061,8 +1103,44 @@ impl CoreEngine {
         if let Some(volume) = warp_volume {
             s.warp_volume = volume.min(100);
         }
+        if let Some(enabled) = match_pointer_speed {
+            s.match_pointer_speed = enabled;
+        }
         self.persist(&s);
         s.clone()
+    }
+
+    /// Sets how fast a peer moves this pointer; `None` is automatic.
+    pub fn set_pointer_speed(&self, peer_id: &str, percent: Option<u16>) -> HubSnapshot {
+        {
+            let mut s = self.state.write().unwrap();
+            if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {
+                peer.pointer_speed =
+                    percent.map(|v| v.clamp(*POINTER_SPEED.start(), *POINTER_SPEED.end()));
+                self.persist(&s);
+            }
+        }
+        self.snapshot()
+    }
+
+    /// Chooses whose scroll direction and speed apply while a peer controls
+    /// this device.
+    pub fn set_scroll_settings(
+        &self,
+        peer_id: &str,
+        local_direction: bool,
+        percent: Option<u16>,
+    ) -> HubSnapshot {
+        {
+            let mut s = self.state.write().unwrap();
+            if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {
+                peer.scroll_local_direction = local_direction;
+                peer.scroll_speed =
+                    percent.map(|v| v.clamp(*POINTER_SPEED.start(), *POINTER_SPEED.end()));
+                self.persist(&s);
+            }
+        }
+        self.snapshot()
     }
 
     pub fn update_settings(&self) -> UpdateSettings {
@@ -1165,6 +1243,9 @@ impl CoreEngine {
             sync_pending: false,
             needs_update: false,
             share_only: false,
+            pointer_speed: None,
+            scroll_local_direction: false,
+            scroll_speed: None,
         });
     }
 
@@ -1297,6 +1378,9 @@ impl CoreEngine {
                 auto_connect: !req.share_only,
                 sync_pending: false,
                 needs_update: false,
+                pointer_speed: None,
+                scroll_local_direction: false,
+                scroll_speed: None,
             });
             id
         };
@@ -1477,9 +1561,11 @@ impl CoreEngine {
             cursor: self.driver.cursor_position(),
             shared_control,
         };
+        let natural = self.driver.natural_scrolling();
         let result = {
             let mut kvm = self.kvm.lock().unwrap();
             kvm.resistance = resistance;
+            kvm.natural = natural;
             step(&mut kvm, &ctx)
         };
         let (swallow, actions) = result.into_parts();
@@ -1661,15 +1747,22 @@ impl CoreEngine {
 
     /// Input arriving from a device that controls this one.
     fn on_controller_message(&self, peer_id: &str, msg: WireMessage) {
-        let (from_os, to_os) = {
+        let natural = self.driver.natural_scrolling();
+        let (from_os, to_os, speed, scroll_direction, scroll_speed) = {
             let s = self.state.read().unwrap();
-            let from = s
-                .peers
-                .iter()
-                .find(|p| p.id == peer_id)
-                .map(|p| p.os.clone())
-                .unwrap_or_default();
-            (from, s.host_os.clone())
+            let peer = s.peers.iter().find(|p| p.id == peer_id);
+            let from = peer.map(|p| p.os.clone()).unwrap_or_default();
+            let speed = peer.filter(|_| s.match_pointer_speed).map(|p| {
+                let percent = p
+                    .pointer_speed
+                    .unwrap_or_else(|| automatic_pointer_speed(&s.local_resolution, &p.resolution));
+                f64::from(percent) / 100.0
+            });
+            let direction = peer.filter(|p| p.scroll_local_direction).map(|_| natural);
+            let scroll = peer
+                .and_then(|p| p.scroll_speed)
+                .map(|percent| f64::from(percent) / 100.0);
+            (from, s.host_os.clone(), speed, direction, scroll)
         };
         let screens = self.screens.read().unwrap().clone();
         let cursor = self.driver.cursor_position();
@@ -1677,6 +1770,9 @@ impl CoreEngine {
         let actions = {
             let mut kvm = self.kvm.lock().unwrap();
             kvm.resistance = resistance;
+            kvm.speed = speed;
+            kvm.scroll_direction = scroll_direction;
+            kvm.scroll_speed = scroll_speed;
             kvm.on_controller(peer_id, msg, (&from_os, &to_os), &screens, cursor)
         };
         self.perform_local(actions);
@@ -3245,7 +3341,8 @@ mod tests {
         let engine = CoreEngine::new(7444);
         assert!(engine.snapshot().warp_sound);
 
-        let updated = engine.set_preferences(true, true, Some(true), Some(false), None, None, None);
+        let updated =
+            engine.set_preferences(true, true, Some(true), Some(false), None, None, None, None);
         assert_eq!(updated.edge_resistance, EdgeResistance::Medium);
         assert_eq!(updated.warp_volume, 100);
         assert!(updated.shared_control, "shared control is on by default");

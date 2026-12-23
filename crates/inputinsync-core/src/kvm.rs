@@ -26,6 +26,10 @@ const PUSH_GAP: Duration = Duration::from_millis(200);
 const HANDOFF_COOLDOWN: Duration = Duration::from_secs(2);
 /// Distance from the edge at which the pointer appears after crossing.
 const ENTRY_INSET: i32 = 3;
+/// Always set on a `Wheel` message.
+const WHEEL_FLAGS: u8 = 1;
+/// Set when the sender scrolls naturally. Older builds never set it.
+const WHEEL_NATURAL: u8 = 2;
 const ESCAPE_HID: u16 = 0x0B; // H, with Ctrl + Alt + Cmd/Win
 const ESCAPE_MODIFIERS: u8 = 1 | 4 | 8;
 
@@ -122,6 +126,19 @@ struct Push {
 #[derive(Default, Debug)]
 pub(crate) struct Kvm {
     pub resistance: Resistance,
+    /// How much faster than sent a controlling device moves this pointer, or
+    /// `None` to leave its movement as it is.
+    pub speed: Option<f64>,
+    /// Fractions of a pixel left over from scaled movement.
+    carry: (f64, f64),
+    /// Whether this device scrolls naturally, told to the devices it controls.
+    pub natural: bool,
+    /// Set to this device's scroll direction when it should win over the
+    /// controlling device's.
+    pub scroll_direction: Option<bool>,
+    /// Scroll speed set here, or `None` to scroll as far as sent.
+    pub scroll_speed: Option<f64>,
+    scroll_carry: (f64, f64),
     /// Things to count, collected by the engine.
     pub tallies: Vec<Tally>,
     push: Option<Push>,
@@ -195,6 +212,15 @@ pub(crate) fn translate_key(hid: u16, modifiers: u8, from_os: &str, to_os: &str)
     };
     let swapped = (modifiers & !(1 | 8)) | ((modifiers & 1) << 3) | ((modifiers & 8) >> 3);
     (hid, swapped)
+}
+
+/// Scales a movement, keeping the fraction for next time so that slow movement
+/// is not lost.
+fn times(delta: i16, factor: f64, carry: &mut f64) -> i16 {
+    let total = f64::from(delta) * factor + *carry;
+    let whole = total.trunc();
+    *carry = total - whole;
+    whole as i16
 }
 
 fn screen_at(screens: &[Rect], x: i32, y: i32) -> Option<Rect> {
@@ -353,6 +379,29 @@ impl Kvm {
             self.push = Some(push);
         }
         through
+    }
+
+    /// Applies the pointer speed.
+    fn scaled(&mut self, dx: i16, dy: i16) -> (i16, i16) {
+        match self.speed {
+            Some(speed) => (
+                times(dx, speed, &mut self.carry.0),
+                times(dy, speed, &mut self.carry.1),
+            ),
+            None => (dx, dy),
+        }
+    }
+
+    /// Applies the scroll direction and speed chosen on this device.
+    fn scrolled(&mut self, dx: i16, dy: i16, sender_natural: bool) -> (i16, i16) {
+        let reverse = self
+            .scroll_direction
+            .is_some_and(|here| here != sender_natural);
+        let factor = self.scroll_speed.unwrap_or(1.0) * if reverse { -1.0 } else { 1.0 };
+        (
+            times(dx, factor, &mut self.scroll_carry.0),
+            times(dy, factor, &mut self.scroll_carry.1),
+        )
     }
 
     /// Ends a push that moved away from the edge before crossing.
@@ -540,7 +589,11 @@ impl Kvm {
                 Some(remote) => {
                     out.push(Action::ToTarget(
                         remote.peer_id.clone(),
-                        WireMessage::Wheel { dx, dy, flags: 1 },
+                        WireMessage::Wheel {
+                            dx,
+                            dy,
+                            flags: WHEEL_FLAGS | if self.natural { WHEEL_NATURAL } else { 0 },
+                        },
                     ));
                     true
                 }
@@ -817,6 +870,8 @@ impl Kvm {
             self.release_injected(&mut out);
             self.away = None;
             self.push = None;
+            self.carry = (0.0, 0.0);
+            self.scroll_carry = (0.0, 0.0);
             self.controlled = Some(Controlled {
                 peer_id: peer_id.to_string(),
                 entry_edge: edge,
@@ -859,6 +914,9 @@ impl Kvm {
                     self.away = Some(peer_id.to_string());
                     out.extend(effect(screens, edge, x, y, false));
                 } else {
+                    // The push at the edge above uses the movement as sent, so
+                    // that the edge failsafe feels the same at any speed.
+                    let (dx, dy) = self.scaled(dx, dy);
                     out.push(Action::Move(dx, dy));
                 }
             }
@@ -870,7 +928,10 @@ impl Kvm {
                 self.injected_buttons.remove(&button);
                 out.push(Action::Button(button, false));
             }
-            WireMessage::Wheel { dx, dy, .. } => out.push(Action::Wheel(dx, dy)),
+            WireMessage::Wheel { dx, dy, flags } => {
+                let (dx, dy) = self.scrolled(dx, dy, flags & WHEEL_NATURAL != 0);
+                out.push(Action::Wheel(dx, dy));
+            }
             WireMessage::KeyDown {
                 hid_usage,
                 modifiers,
@@ -1032,6 +1093,60 @@ mod tests {
             dx,
             dy: 0,
         }
+    }
+
+    #[test]
+    fn pointer_speed_scales_movement_without_losing_fractions() {
+        let mut kvm = Kvm {
+            speed: Some(1.5),
+            ..Kvm::default()
+        };
+        let os = ("windows", "macos");
+        let enter = WireMessage::Attach {
+            edge: ScreenEdge::Left,
+            seq: 1,
+        };
+        kvm.on_controller("peer-1", enter, os, &SCREEN, (900, 500));
+        let step = WireMessage::MouseMoveRel { dx: 1, dy: -3 };
+        let mut total = (0, 0);
+        for _ in 0..4 {
+            for action in kvm.on_controller("peer-1", step.clone(), os, &SCREEN, (900, 500)) {
+                if let Action::Move(dx, dy) = action {
+                    total = (total.0 + dx, total.1 + dy);
+                }
+            }
+        }
+        assert_eq!(total, (6, -18));
+    }
+
+    #[test]
+    fn scrolling_can_follow_either_device() {
+        let wheel = |here: Option<bool>, speed: Option<f64>, flags: u8| {
+            let mut kvm = Kvm {
+                scroll_direction: here,
+                scroll_speed: speed,
+                ..Kvm::default()
+            };
+            let os = ("windows", "macos");
+            let enter = WireMessage::Attach {
+                edge: ScreenEdge::Left,
+                seq: 1,
+            };
+            kvm.on_controller("peer-1", enter, os, &SCREEN, (900, 500));
+            let msg = WireMessage::Wheel {
+                dx: 0,
+                dy: 10,
+                flags,
+            };
+            kvm.on_controller("peer-1", msg, os, &SCREEN, (900, 500))
+        };
+        // As sent.
+        assert_eq!(wheel(None, None, 1), [Action::Wheel(0, 10)]);
+        // This device scrolls naturally and the sender does not.
+        assert_eq!(wheel(Some(true), None, 1), [Action::Wheel(0, -10)]);
+        // Both scroll naturally, so nothing changes.
+        assert_eq!(wheel(Some(true), None, 3), [Action::Wheel(0, 10)]);
+        assert_eq!(wheel(Some(false), Some(2.0), 3), [Action::Wheel(0, -20)]);
     }
 
     #[test]

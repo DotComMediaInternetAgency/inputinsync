@@ -98,6 +98,8 @@ inputinsync/
   6. Pushing back past the entry edge returns control (`EDGE_LEAVE`). The Fast Switch Keybind or emergency hotkey (`⌃⌥⌘H` / `Ctrl+Alt+Win+H`) sends `RELEASE_ALL`. Losing the connection frees the cursor and releases every held key and button.
   7. Switching with the shortcut or tray instead keeps the pointer at the same relative position: `POINTER_ENTER` places it where the target's pointer was, and jumping back uses the `POINTER_AT` reply. No edge effect plays. Border crossings show the warp animation; when **Border warp sound** (`warp_sound`) is enabled, the departing device plays the synthesized cue at persisted `warp_volume` (`0`–`100`).
 
+The controlled computer applies its per-peer pointer and scroll preferences to incoming movement before the driver injects it (`set_pointer_speed` and `set_scroll_settings` IPC commands).
+
 ### 4.2 Sending a tab to a chosen device
 
 A shortcut opens a picker of paired devices with how each is reached (LAN, Tailscale or offline), and sends the front browser tab to the chosen one, or straight to a default device. It does not need a keyboard and mouse connection. The warp effect and wind sound play on both ends. See `docs/DEVELOPER_INSTRUCTIONS.md`, "Send a tab".

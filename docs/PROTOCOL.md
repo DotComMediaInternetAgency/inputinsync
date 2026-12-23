@@ -30,7 +30,7 @@ Every binary message begins with a 1-byte `opcode`:
 | `0x02` | `MOUSE_MOVE_ABS` | `x_norm: u16`, `y_norm: u16` | Normalized `0..65535` across the target's main display, the one mirrored (Live Mirror direct touch). |
 | `0x03` | `MOUSE_DOWN` | `button: u8` | `0=Left, 1=Right, 2=Middle, 3=Back, 4=Forward`. |
 | `0x04` | `MOUSE_UP` | `button: u8` | Matches `MOUSE_DOWN`. |
-| `0x05` | `WHEEL` | `dx: i16`, `dy: i16`, `flags: u8` | `flags & 1` = high-precision pixel scroll vs line notch. |
+| `0x05` | `WHEEL` | `dx: i16`, `dy: i16`, `flags: u8` | `flags & 1` = high-precision pixel scroll vs line notch; `flags & 2` = the sender scrolls naturally. Builds without the second flag never set it. |
 | `0x06` | `KEY_DOWN` | `hid_usage: u16`, `modifiers: u8` | USB HID usage code + bitmask (`Ctrl=1, Shift=2, Alt=4, Meta/Cmd=8`). |
 | `0x07` | `KEY_UP` | `hid_usage: u16`, `modifiers: u8` | Matches `KEY_DOWN`. |
 | `0x08` | `TEXT_INPUT` | `len: u16`, `utf8: [u8; len]` | Direct Unicode text injection (mobile soft keyboard / IME). |

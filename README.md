@@ -41,11 +41,22 @@ Devices pair with your approval and authenticate every connection, but **traffic
 | **Active Apps & Instant Switching** | View running applications/windows on the controlled Mac or Windows machine from your phone (or peer desktop) and switch focus with a single tap. |
 | **Statistics** | Counts, combined across paired computers, of switches, time on the other computer, keys and clicks sent and more, with an adjustable estimate of the time saved. |
 | **Unified Cross-Platform UI & Settings** | Identical warm-charcoal & amber Stitch design across macOS and Windows, dedicated **Settings** window (`⌘,` / `Ctrl+,` and native macOS App Menu) including launch, remote unlock, clipboard sync, **Shared keyboard and mouse**, **Border warp sound** toggles, **Edge failsafe** and **warp sound volume**, paired with native **macOS Menu Bar** and **Windows System Tray** controls. Network tabs and peer actions use clear icons and connection-state colors; the display layout shows a **Run app or connect device** prompt while its paired device is offline. |
-| **Guided macOS Permission Onboarding** | Floating always-on-top **Device Control and Data Access** guide with live Accessibility, Input Monitoring, and Screen Recording status. Dock reopen and menu actions restore hidden windows through the shared lifecycle path. |
+| **Guided macOS Permission Onboarding** | Floating always-on-top **Device Control and Data Access** guide with live Accessibility, Input Monitoring, and Screen Recording status. When all primary windows are hidden, InputInSync stays active from the Menu Bar and hides its Dock icon; menu actions and app reopen restore hidden windows. |
 | **Customizable Fast Switch Keybinds** | Jump between Mac and Windows without hitting a screen edge using presets (`Double Middle Click`, `Middle Click`, `⌘/Ctrl + Middle Click`, `Side Button 4/5`, `Ctrl+Alt+S`, `Double-Tap Option/Alt`) or a custom recorded mouse/keyboard binding. Shortcuts are recorded with a **Record** button, with suggestions and warnings about clashes. |
 | **Clipboard Sync, Live Discovery & Approval Pairing** | Automatic search of the local network and Tailscale with visible progress, `+ Add Device` by IP or name when nothing turns up, and **no PINs**: click **Connect**, then **Approve** on the other device. Clipboard sync can be switched off. |
 
-macOS scales remote relative mouse movement for the native display pixel-to-point ratio, keeping pointer speed consistent on Retina displays.
+### Pointer and scrolling
+
+**Settings → Pointer and Scrolling** sets how another computer's mouse behaves here. Set it on the computer being controlled, once per paired computer:
+
+| Setting | Choices |
+| :--- | :--- |
+| Match pointer speed | On (default) or off, which moves the pointer exactly as sent |
+| Pointer speed | **Automatic** (default: faster when this main screen is wider than theirs, never slower) or 25–400% |
+| Scroll direction | **Same as the other computer** (default) or **Same as this computer** |
+| Scroll speed | **As sent** (default) or 25–400% |
+
+Choosing one computer for direction and the other for speed gives a hybrid. Your system mouse and trackpad settings are not changed.
 
 Clipboard Sync can be switched off to stop both outgoing clipboard polling and incoming clipboard updates.
 

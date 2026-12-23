@@ -5,6 +5,21 @@ and go up by `0.0.1` only when a release is approved.
 
 ## [Unreleased]
 
+### Added
+
+- **Settings → Pointer and Scrolling**, set per paired computer for when it controls this one:
+  pointer speed (Automatic or 25–400%), scroll direction (the other computer's or this one's) and
+  scroll speed (as sent or 25–400%). Pointer speed can be switched off altogether. System mouse
+  settings are never changed.
+
+### Fixed
+
+- On macOS, the pointer no longer crawls or loses movement when another computer controls it.
+
+### Changed
+
+- On macOS, closing or hiding the last primary window removes the Dock icon while InputInSync keeps running from the Menu Bar. Reopening a window restores the Dock icon.
+
 ## [0.1.0] - 2026-12-23
 
 First public release.

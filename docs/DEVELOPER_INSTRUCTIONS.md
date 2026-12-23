@@ -80,6 +80,25 @@ A tab answered later is reported with `TAB_ANSWER`; only the device asked, for t
 - IPC: `get_stats`, `set_saved_seconds`, `reset_stats`.
 - Sync: every 30 s each device asks its connected, paired devices for their own counts (`STATS_REQ` / `STATS_RES`). A device shares only what it counted itself and keeps one copy per peer, keyed by the random `device` id in `stats.json`, so totals are never counted twice. The newest estimate values win. A reset carries a time (`reset_ms`): devices erase their counts when they learn of a newer one, and older copies are discarded.
 
+
+### Pointer and scrolling
+
+These preferences describe how one paired computer's input behaves on this one. They are stored on the controlled computer, on its `PeerDevice`, and applied in `inputinsync-core/src/kvm.rs`, so both platforms behave alike and the mobile controller is unaffected.
+
+| Field | Default | Meaning |
+| :--- | :--- | :--- |
+| `match_pointer_speed` (global) | on | Off moves the pointer exactly as sent |
+| `pointer_speed` | `None` | Percent, `25..=400`. `None` is Automatic: this main screen's width over the peer's, never below 100% |
+| `scroll_local_direction` | off | Use this computer's scroll direction instead of the peer's |
+| `scroll_speed` | `None` | Percent, `25..=400`. `None` scrolls as far as sent |
+
+- Never change the operating system's mouse, trackpad or scroll settings.
+- Keep fractions between events when scaling, so slow movement is not lost.
+- The edge failsafe uses movement as sent, so pointer speed does not change how hard an edge is to cross.
+- `WHEEL` flag `2` tells the receiver that the sender scrolls naturally. A sender without it is treated as traditional.
+- `PlatformDriver::natural_scrolling` defaults to `false`. macOS reads `com.apple.swipescrolldirection`. Windows does not read its per-device direction setting yet.
+- Add a new input preference in this order: `PeerDevice` with a serde default, `kvm.rs` with a test, the Tauri command, `PointerScrollSettings.tsx`, then these documents.
+
 ## 3. Treat persistence, protocol, and errors as contracts
 
 - Keep wire formats little-endian and update `docs/PROTOCOL.md` in the same change as any opcode or framing change. Add round-trip coverage for new protocol types.
@@ -100,7 +119,8 @@ A tab answered later is reported with `TAB_ANSWER`; only the device asked, for t
 ## 5. Preserve window and tray lifecycle
 
 - Closing a desktop window hides it and leaves background KVM/mobile services running; the explicit Quit action exits the app.
-- Every action that restores a hidden or minimized window must use the shared `restore_window` helper in `src-tauri/src/lib.rs`. The order is `unminimize`, `show`, then `set_focus`; on macOS the app is unhidden first, and `RunEvent::Reopen` (Dock click or opening the app again) restores a window.
+- On macOS, hide the Dock icon when all primary windows (`main`, `settings`, and `permissions-guide`) are hidden. Keep the Menu Bar item available for controls and reopening; the native Hide command also hides the Dock icon. Restore Dock visibility before unhiding, unminimizing, showing, and focusing a window. Auxiliary tab and warp windows do not keep the Dock icon visible.
+- Every action that restores a hidden or minimized window must use the shared `restore_window` helper in `src-tauri/src/lib.rs`. The order is restore Dock visibility, unhide the app on macOS, then `unminimize`, `show`, and `set_focus`; Dock/app reopen and second-launch events restore a window.
 - Do not discard restore errors. Report a missing window label or failed platform operation to stderr with enough context to identify the action, without including secrets.
 - Keep the macOS Permission Guide, Settings, and main hub restoration paths on the same lifecycle contract.
 

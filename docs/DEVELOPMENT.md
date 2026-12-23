@@ -46,7 +46,7 @@ Versions, releases and the updater are described in [`RELEASING.md`](RELEASING.m
 
 ## 4. Window Restore Diagnostics
 
-Menu and tray actions that reveal a hidden or minimized window must call the shared `restore_window` helper in `src-tauri/src/lib.rs`. On macOS, it unhides the application before attempting `unminimize`, `show`, then `set_focus`; Dock/app reopen events use the same helper. It reports missing window labels or operation failures through stderr. Keep all main, Settings, and Permission Guide restore paths on this helper so platform-specific failures are observable.
+Menu and tray actions that reveal a hidden or minimized window must call the shared `restore_window` helper in `src-tauri/src/lib.rs`. On macOS, it restores Dock visibility and unhides the application before attempting `unminimize`, `show`, then `set_focus`; Dock/app reopen and second-launch events use the same helper. When all primary windows are hidden, the Dock icon is hidden while the Menu Bar item and background services remain available. The native Hide command follows that behavior. The helper reports missing window labels or operation failures through stderr. Keep all main, Settings, and Permission Guide restore paths on this helper so platform-specific failures are observable.
 
 ---
 

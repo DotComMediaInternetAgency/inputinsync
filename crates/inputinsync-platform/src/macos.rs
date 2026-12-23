@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use core_foundation::base::TCFType;
 use core_foundation::dictionary::CFDictionary;
@@ -40,6 +40,57 @@ static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 static HELD_BUTTONS: AtomicU8 = AtomicU8::new(0);
 static LAST_CLICK_MS: AtomicU64 = AtomicU64::new(0);
 static CLICK_COUNT: AtomicI64 = AtomicI64::new(1);
+
+/// Where InputInSync last put the pointer, and when.
+static PLACED: Mutex<Option<(CGPoint, Instant)>> = Mutex::new(None);
+/// macOS applies a posted event a little later, so for this long the position it
+/// reports may still be the old one.
+const PLACED_FOR: Duration = Duration::from_millis(100);
+
+/// Where the pointer was just put, if that is newer than what macOS may report.
+fn recently_placed(placed: Option<(CGPoint, Instant)>, now: Instant) -> Option<CGPoint> {
+    placed
+        .filter(|(_, at)| now.duration_since(*at) < PLACED_FOR)
+        .map(|(point, _)| point)
+}
+
+fn note_placed(point: CGPoint) {
+    if let Ok(mut placed) = PLACED.lock() {
+        *placed = Some((point, Instant::now()));
+    }
+}
+
+/// Lets macOS say where the pointer is again, as this device's mouse moved it.
+fn forget_placed() {
+    if let Ok(mut placed) = PLACED.lock() {
+        *placed = None;
+    }
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFPreferencesCurrentApplication: core_foundation::string::CFStringRef;
+    fn CFPreferencesGetAppBooleanValue(
+        key: core_foundation::string::CFStringRef,
+        application: core_foundation::string::CFStringRef,
+        valid: *mut u8,
+    ) -> u8;
+}
+
+/// Reads the system's "Natural scrolling" switch, which is on unless turned off.
+fn read_natural_scrolling() -> bool {
+    let key = CFString::from_static_string("com.apple.swipescrolldirection");
+    let mut valid = 0u8;
+    // SAFETY: the key and `valid` outlive the call.
+    let value = unsafe {
+        CFPreferencesGetAppBooleanValue(
+            key.as_concrete_TypeRef(),
+            kCFPreferencesCurrentApplication,
+            &mut valid,
+        )
+    };
+    valid == 0 || value != 0
+}
 
 /// Marks events injected by InputInSync so that its own event tap ignores them.
 const EVENT_MARK: i64 = 0x4949_5359;
@@ -382,6 +433,7 @@ impl MacOsDriver {
         let ev = CGEvent::new_mouse_event(src, kind, point, button)
             .map_err(|_| PlatformError::Failed("CGEvent mouse move failed".into()))?;
         Self::post(&ev);
+        note_placed(point);
         Ok(())
     }
 
@@ -424,6 +476,10 @@ impl MacOsDriver {
     }
 
     fn current_cursor_point() -> Result<CGPoint, PlatformError> {
+        let placed = PLACED.lock().ok().and_then(|p| *p);
+        if let Some(point) = recently_placed(placed, Instant::now()) {
+            return Ok(point);
+        }
         let src = Self::event_source()?;
         let ev = CGEvent::new(src)
             .map_err(|_| PlatformError::Failed("Unable to query cursor location".into()))?;
@@ -695,6 +751,22 @@ impl PlatformDriver for MacOsDriver {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Mac".to_string())
+    }
+
+    fn natural_scrolling(&self) -> bool {
+        // Asked for every input message, so only look again now and then.
+        static CACHE: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+        let Ok(mut cache) = CACHE.lock() else {
+            return read_natural_scrolling();
+        };
+        match *cache {
+            Some((value, at)) if at.elapsed() < Duration::from_secs(2) => value,
+            _ => {
+                let value = read_natural_scrolling();
+                *cache = Some((value, Instant::now()));
+                value
+            }
+        }
     }
 
     fn display_resolution(&self) -> String {
@@ -1017,6 +1089,7 @@ impl PlatformDriver for MacOsDriver {
                             | CGEventType::LeftMouseDragged
                             | CGEventType::RightMouseDragged
                             | CGEventType::OtherMouseDragged => {
+                                forget_placed();
                                 let location = ev.location();
                                 let swallow = callback(KvmHookEvent::PointerMove {
                                     x: location.x as i32,
@@ -1094,6 +1167,7 @@ impl PlatformDriver for MacOsDriver {
         let point = CGPoint::new(f64::from(x), f64::from(y));
         CGDisplay::warp_mouse_cursor_position(point)
             .map_err(|_| PlatformError::Failed("Cursor warp failed".into()))?;
+        note_placed(point);
         // Ends the short input pause that macOS applies after a warp.
         if !CURSOR_LOCKED.load(Ordering::SeqCst) {
             let _ = CGDisplay::associate_mouse_and_mouse_cursor_position(true);
@@ -1166,15 +1240,11 @@ impl PlatformDriver for MacOsDriver {
 
     fn inject_mouse_rel(&self, dx: i16, dy: i16) -> Result<(), PlatformError> {
         let cur = Self::current_cursor_point()?;
-        // Relative wire deltas are captured in source pixels. CoreGraphics cursor
-        // coordinates are logical points, so compensate for Retina backing scale.
-        let display = CGDisplay::main();
-        let bounds = display.bounds();
-        let scale_x = display.pixels_wide() as f64 / bounds.size.width.max(1.0);
-        let scale_y = display.pixels_high() as f64 / bounds.size.height.max(1.0);
+        // One unit of movement is one point, so Retina needs no correction here.
+        // The pointer speed setting is applied by the core before this.
         Self::post_move(Self::clamp_to_displays(
-            cur.x + f64::from(dx) * scale_x,
-            cur.y + f64::from(dy) * scale_y,
+            cur.x + f64::from(dx),
+            cur.y + f64::from(dy),
         ))
     }
 
@@ -1400,6 +1470,15 @@ impl PlatformDriver for MacOsDriver {
 
 #[cfg(test)]
 mod app_tests {
+    #[test]
+    fn a_just_placed_pointer_is_trusted_only_briefly() {
+        let now = std::time::Instant::now();
+        let placed = Some((super::CGPoint::new(5.0, 6.0), now));
+        assert!(super::recently_placed(placed, now).is_some());
+        assert!(super::recently_placed(placed, now + super::PLACED_FOR).is_none());
+        assert!(super::recently_placed(None, now).is_none());
+    }
+
     use super::*;
 
     #[test]

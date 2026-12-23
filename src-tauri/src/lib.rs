@@ -221,6 +221,7 @@ fn set_preferences(
     shared_control: Option<bool>,
     edge_resistance: Option<EdgeResistance>,
     warp_volume: Option<u8>,
+    match_pointer_speed: Option<bool>,
     state: State<'_, AppState>,
 ) -> HubSnapshot {
     state.0.set_preferences(
@@ -231,7 +232,29 @@ fn set_preferences(
         shared_control,
         edge_resistance,
         warp_volume,
+        match_pointer_speed,
     )
+}
+
+#[tauri::command]
+fn set_scroll_settings(
+    peer_id: String,
+    local_direction: bool,
+    percent: Option<u16>,
+    state: State<'_, AppState>,
+) -> HubSnapshot {
+    state
+        .0
+        .set_scroll_settings(&peer_id, local_direction, percent)
+}
+
+#[tauri::command]
+fn set_pointer_speed(
+    peer_id: String,
+    percent: Option<u16>,
+    state: State<'_, AppState>,
+) -> HubSnapshot {
+    state.0.set_pointer_speed(&peer_id, percent)
 }
 
 #[tauri::command]
@@ -337,6 +360,11 @@ fn restore_window(app: &AppHandle, label: &str) -> Result<(), String> {
         .ok_or_else(|| format!("window '{label}' is not registered"))?;
     let mut errors = Vec::new();
 
+    // Restore the Dock entry before showing a background app window.
+    #[cfg(target_os = "macos")]
+    if let Err(error) = app.set_dock_visibility(true) {
+        errors.push(format!("show Dock icon: {error}"));
+    }
     // After Hide (Cmd+H) the whole app is hidden, and its windows cannot show.
     #[cfg(target_os = "macos")]
     if let Err(error) = app.show() {
@@ -356,6 +384,37 @@ fn restore_window(app: &AppHandle, label: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(errors.join("; "))
+    }
+}
+
+/// Hide the Dock icon while the app has no primary window on screen.
+/// Auxiliary tab and warp windows do not keep the app in the Dock.
+fn update_dock_visibility(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let any_primary_window_visible = ["main", "settings", "permissions-guide"]
+            .into_iter()
+            .filter_map(|label| app.get_webview_window(label))
+            .any(|window| window.is_visible().unwrap_or(false));
+        if !any_primary_window_visible {
+            if let Err(error) = app.set_dock_visibility(false) {
+                eprintln!("InputInSync: failed to hide Dock icon for background app: {error}");
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+}
+
+#[cfg(target_os = "macos")]
+fn hide_app_to_menu_bar(app: &AppHandle) {
+    if let Err(error) = app.hide() {
+        eprintln!("InputInSync: failed to hide app to menu bar: {error}");
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = app.set_dock_visibility(false) {
+        eprintln!("InputInSync: failed to hide Dock icon for background app: {error}");
     }
 }
 
@@ -394,7 +453,10 @@ fn open_settings(app: AppHandle) {
 #[tauri::command]
 fn close_permission_guide(app: AppHandle) {
     if let Some(win) = app.get_webview_window("permissions-guide") {
-        let _ = win.hide();
+        if let Err(error) = win.hide() {
+            eprintln!("InputInSync: failed to hide permission guide: {error}");
+        }
+        update_dock_visibility(&app);
     }
 }
 
@@ -452,7 +514,13 @@ pub fn run() {
                 if window.label() == tab_window::LABEL {
                     window.state::<AppState>().0.close_tab_picker();
                 } else {
-                    let _ = window.hide();
+                    if let Err(error) = window.hide() {
+                        eprintln!(
+                            "InputInSync: failed to hide {} window after close request: {error}",
+                            window.label()
+                        );
+                    }
+                    update_dock_visibility(window.app_handle());
                 }
             }
         })
@@ -658,7 +726,13 @@ pub fn run() {
                     Some("CmdOrCtrl+,"),
                 )?;
                 let app_sep2 = PredefinedMenuItem::separator(app)?;
-                let app_hide = PredefinedMenuItem::hide(app, Some("Hide InputInSync"))?;
+                let app_hide = MenuItem::with_id(
+                    app,
+                    "app_hide",
+                    "Hide InputInSync",
+                    true,
+                    Some("CmdOrCtrl+H"),
+                )?;
                 let app_sep3 = PredefinedMenuItem::separator(app)?;
                 let app_quit = PredefinedMenuItem::quit(app, Some("Quit InputInSync"))?;
                 let app_sub = Submenu::with_items(
@@ -677,10 +751,10 @@ pub fn run() {
                 )?;
                 let app_menu = Menu::with_items(app, &[&app_sub])?;
                 app.set_menu(app_menu)?;
-                app.on_menu_event(|app, event| {
-                    if event.id.as_ref() == "app_settings" {
-                        show_settings_window(app);
-                    }
+                app.on_menu_event(|app, event| match event.id.as_ref() {
+                    "app_settings" => show_settings_window(app),
+                    "app_hide" => hide_app_to_menu_bar(app),
+                    _ => {}
                 });
             }
 
@@ -730,6 +804,8 @@ pub fn run() {
             set_shortcut_recording,
             set_double_click_window,
             set_preferences,
+            set_pointer_speed,
+            set_scroll_settings,
             open_accessibility_settings,
             open_permission_guide,
             request_permission,

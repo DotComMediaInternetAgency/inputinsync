@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Cloud, EthernetPort, ShieldCheck } from "lucide-react";
 import TabSendSettings, { type TabSettings } from "./TabSendSettings";
 import Toggle from "./Toggle";
+import PointerScrollSettings, { type PointerPeer } from "./PointerScrollSettings";
 import ShortcutRecorder from "./ShortcutRecorder";
 import type { Trigger as SwitchTrigger } from "./shortcuts";
 import { describeUpdate, useUpdateStatus } from "./UpdateBanner";
@@ -37,7 +38,9 @@ interface HubSnapshot {
   warpVolume: number;
   tabSend: TabSettings;
   updates: { check: boolean; install: boolean };
-  peers: { id: string; name: string; paired: boolean }[];
+  matchPointerSpeed: boolean;
+  automaticPointerSpeeds: Record<string, number>;
+  peers: PointerPeer[];
   permissions: { accessibility: boolean; screenRecording: boolean; inputMonitoring: boolean };
 }
 
@@ -77,6 +80,7 @@ export default function Settings() {
       sharedControl: boolean;
       edgeResistance: HubSnapshot["edgeResistance"];
       warpVolume: number;
+      matchPointerSpeed: boolean;
     }>
   ) => {
     invoke<HubSnapshot>("set_preferences", {
@@ -87,6 +91,7 @@ export default function Settings() {
       sharedControl: patch.sharedControl ?? hub.sharedControl,
       edgeResistance: patch.edgeResistance ?? hub.edgeResistance,
       warpVolume: patch.warpVolume ?? hub.warpVolume,
+      matchPointerSpeed: patch.matchPointerSpeed ?? hub.matchPointerSpeed,
     })
       .then(setHub)
       .catch(() => {});
@@ -205,6 +210,14 @@ export default function Settings() {
           </select>
         </label>
       </section>
+
+      <PointerScrollSettings
+        peers={hub.peers}
+        matchPointerSpeed={hub.matchPointerSpeed}
+        automaticSpeeds={hub.automaticPointerSpeeds}
+        onMatchChange={(matchPointerSpeed) => updatePrefs({ matchPointerSpeed })}
+        onSaved={(next) => setHub(next as HubSnapshot)}
+      />
 
       {/* Fast Switch Keybinds */}
       <section className="rounded-lg bg-dark-surface-container border border-dark-outline-variant p-3 flex flex-col gap-2.5">
