@@ -5,6 +5,10 @@ and go up by `0.0.1` only when a release is approved.
 
 ## [Unreleased]
 
+### Changed
+
+- Updates are signed with a new key. Version 0.1.0 cannot update itself; install the next version by hand once.
+
 ## [0.1.0] - 2026-12-23
 
 First public release.
