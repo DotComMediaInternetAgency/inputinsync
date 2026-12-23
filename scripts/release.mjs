@@ -64,6 +64,16 @@ const keyFile = join(homedir(), ".tauri", "inputinsync-updater.key");
 if (!process.env.TAURI_SIGNING_PRIVATE_KEY && !existsSync(keyFile)) {
   fail(`the update signing key is missing (${keyFile}).`);
 }
+// The key's passphrase comes from the environment, or from a private file named
+// in this clone's settings. It is never written to the repository or printed.
+let passphrase = process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
+if (passphrase === undefined) {
+  const file = attempt("git", ["config", "inputinsync.signingPassphraseFile"]);
+  if (!file || !existsSync(file)) {
+    fail('name the passphrase file: git config inputinsync.signingPassphraseFile "<path>"');
+  }
+  passphrase = readFileSync(file, "utf8").replace(/[\r\n]+$/, "");
+}
 // The same certificate every time, kept in this clone's settings, not in the repository.
 let signingIdentity = process.env.APPLE_SIGNING_IDENTITY;
 if (!windows && !signingIdentity) {
@@ -158,12 +168,13 @@ const source = join(windows ? "C:\\Users\\Public" : "/Users/Shared", "inputinsyn
 if (!existsSync(source)) run("git", ["clone", "--quiet", "--no-hardlinks", root, source]);
 run("git", ["-C", source, "fetch", "--quiet", "--force", "--tags", root]);
 run("git", ["-C", source, "checkout", "--quiet", "--force", "--detach", tag]);
+delete process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
 run("npm", ["ci"], { cwd: source });
 
 const env = { ...process.env };
 if (!windows) env.APPLE_SIGNING_IDENTITY = signingIdentity;
 env.TAURI_SIGNING_PRIVATE_KEY ??= keyFile;
-env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ??= "";
+env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = passphrase;
 env.CARGO_ENCODED_RUSTFLAGS = `--remap-path-prefix=${homedir()}=/build`;
 const out = mkdtempSync(join(tmpdir(), "inputinsync-release-"));
 const config = join(out, "updater.json");

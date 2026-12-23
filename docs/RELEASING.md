@@ -47,6 +47,11 @@ Then install on this Mac with
 `src-tauri/tauri.conf.json`. Back up the private key: if it is lost, installed apps can never
 update again. Never commit, upload or log it.
 
+The key is protected by a passphrase. Never put the passphrase in the repository, a command line,
+a log or a chat. The release script takes it from `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, or reads
+it from a private file named once per clone with
+`git config inputinsync.signingPassphraseFile "<path>"`.
+
 The backup copy lives in the owner's private key vault (cloud storage, outside this repository),
 in this app's own folder as `updater.key` and `updater.key.pub`. To set up another computer, copy
 `updater.key` to `~/.tauri/inputinsync-updater.key`. After creating or replacing a key, update the
