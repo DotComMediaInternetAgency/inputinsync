@@ -16,6 +16,7 @@ This repository follows these guidelines and the engineering contract in [`docs/
 
 - Never change the version without the owner's confirmation; keep the current one until they say to bump. A bump is `+0.0.1` unless they name another version.
 - Add every user-visible change to `CHANGELOG.md` under `[Unreleased]`, and keep the docs in step with it.
+- Never run CI on GitHub: no workflows in `.github/`. Verify, build and release on the owner's computers only.
 - Release only on an explicit request, with `scripts/release.mjs`. The full rules, signing keys and updater behaviour are in [`docs/RELEASING.md`](docs/RELEASING.md).
 
 ## Documentation & Standardization Invariants

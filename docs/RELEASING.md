@@ -21,35 +21,35 @@ section, and it becomes the release notes and the update prompt's text.
 
 ## Release
 
+**Never run CI on GitHub.** Verification, builds and releases happen only on the owner's own
+computers. Do not add workflows under `.github/workflows/`.
+
 Releasing needs the owner's explicit request. From a clean `main`:
 
-`node scripts/release.mjs` (options: `--bump`, `--keep`, `--local`)
+`node scripts/release.mjs` (options: `--bump`, `--keep`)
 
 It asks about the version, dates the changelog, runs `npm run verify:prebuild`, asks again,
-then commits, tags `vX.Y.Z` and pushes.
+commits, tags `vX.Y.Z`, pushes, builds this computer's installer and publishes it with the
+update feed. It builds from a copy in a shared folder (`/Users/Shared/inputinsync-build` or
+`C:\\Users\\Public\\inputinsync-build`) so that the app does not record a personal folder name.
 
-- **Without `--local`** the tag starts [the release workflow](../.github/workflows/build.yml),
-  which builds Apple silicon, Intel and Windows installers and publishes them.
-- **With `--local`** this Mac builds and publishes its own architecture only, for when GitHub
-  Actions is unavailable.
+**Both platforms.** Release on one computer, then pull and run the script on the other: it sees
+the published version lacks its installer and adds it to the same release and feed. The second
+computer needs the same update key and `gh` signed in.
 
-Then install on this Mac with `bash scripts/install-macos.sh` (after `--local`) or from the
-release download.
+Then install on this Mac with
+`bash scripts/install-macos.sh /Users/Shared/inputinsync-build/target/release/bundle/macos/InputInSync.app`.
 
 ## Signing keys
 
 **Update signing key** (required). Create it once with the Tauri signer, stored at
 `~/.tauri/inputinsync-updater.key`; put the public half in `plugins.updater.pubkey` in
 `src-tauri/tauri.conf.json`. Back up the private key: if it is lost, installed apps can never
-update again. Never commit or log it.
+update again. Never commit, upload or log it.
 
 **macOS certificate.** Sign every release with the same certificate, or macOS may ask for the
-permissions again after an update. For `--local`, name it once per clone with
+permissions again after an update. Name it once per clone with
 `git config inputinsync.signingIdentity "<certificate name>"` (or set `APPLE_SIGNING_IDENTITY`).
-
-**Workflow secrets:** `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, and
-optionally `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`. The
-owner adds them.
 
 ## How updates reach users
 

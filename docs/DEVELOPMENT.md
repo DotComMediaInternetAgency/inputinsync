@@ -50,7 +50,6 @@ Menu and tray actions that reveal a hidden or minimized window must call the sha
 
 ---
 
-## 5. CI / Release Automation
+## 5. No Hosted CI
 
-- **Pull Requests & `main`** ([`.github/workflows/checks.yml`](../.github/workflows/checks.yml)): Runs `npm run verify:prebuild` on both `macos-latest` and `windows-latest`.
-- **Releases & Tags (`v*`)** ([`.github/workflows/build.yml`](../.github/workflows/build.yml)): Runs `verify` then bundles `aarch64-apple-darwin`, `x86_64-apple-darwin`, and `x86_64-pc-windows-msvc` via `tauri-apps/tauri-action`.
+Never run CI on GitHub. Verify with `npm run verify:prebuild` on your own computer and release locally; see [`RELEASING.md`](RELEASING.md).

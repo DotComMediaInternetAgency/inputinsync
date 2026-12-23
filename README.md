@@ -56,7 +56,7 @@ Windows clipboard sync uses the native clipboard API without launching shell hel
 ## Documentation Index
 
 - **[`docs/DEVELOPER_INSTRUCTIONS.md`](docs/DEVELOPER_INSTRUCTIONS.md)** — Cross-layer ownership, macOS/Windows parity, UI consistency, lifecycle, and documentation rules.
-- **[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)** — Project layout, contributor verification rules, CI references, and externally managed operation boundaries.
+- **[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)** — Project layout, contributor verification rules, local-only verification, and externally managed operation boundaries.
 - **[`docs/RELEASING.md`](docs/RELEASING.md)** — Version rule, changelog, release script, signing keys and updates.
 - **[`docs/STANDARDS.md`](docs/STANDARDS.md)** — Durable engineering, UI token, cross-platform parity, privacy, and protocol standardization rules.
 

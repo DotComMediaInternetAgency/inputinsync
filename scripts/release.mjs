@@ -1,27 +1,43 @@
 #!/usr/bin/env node
-// Releases InputInSync: asks about the version, dates the changelog, verifies,
-// tags and publishes. See docs/RELEASING.md.
+// Releases InputInSync from this computer. Nothing is built on GitHub.
+// See docs/RELEASING.md.
 //
-//   node scripts/release.mjs [--bump | --keep] [--local]
+//   node scripts/release.mjs [--bump | --keep]
 //
 // --bump   raise the version by 0.0.1 without asking
 // --keep   release the current version without asking
-// --local  build and publish from this Mac instead of GitHub Actions
+//
+// If the current version is already published without this computer's installer
+// (Windows after macOS, say), the script adds it to that release.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 
-process.chdir(fileURLToPath(new URL("..", import.meta.url)));
+const root = fileURLToPath(new URL("..", import.meta.url));
+process.chdir(root);
 
 const args = new Set(process.argv.slice(2));
-const local = args.has("--local");
+const windows = process.platform === "win32";
+if (!windows && process.platform !== "darwin") {
+  console.error("release: run this on macOS or Windows.");
+  process.exit(1);
+}
+// npm and npx are command files on Windows, which need a shell.
+const shell = (command) => windows && (command === "npm" || command === "npx");
 const run = (command, argv, options = {}) =>
-  execFileSync(command, argv, { stdio: "inherit", ...options });
+  execFileSync(command, argv, { stdio: "inherit", shell: shell(command), ...options });
 const read = (command, argv) => execFileSync(command, argv, { encoding: "utf8" }).trim();
+const attempt = (command, argv) => {
+  try {
+    return execFileSync(command, argv, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return null;
+  }
+};
 const fail = (message) => {
   console.error(`release: ${message}`);
   process.exit(1);
@@ -35,133 +51,169 @@ async function ask(question) {
   return /^y(es)?$/i.test(answer.trim());
 }
 
-const current = JSON.parse(readFileSync("package.json", "utf8")).version;
-const [major, minor, patch] = current.split(".").map(Number);
-const next = `${major}.${minor}.${patch + 1}`;
-
 if (read("git", ["branch", "--show-current"]) !== "main") fail("release from main.");
 if (read("git", ["status", "--porcelain"])) fail("commit or stash your changes first.");
-
-console.log(`Current version: ${current}`);
-let bump;
-if (args.has("--bump")) bump = true;
-else if (args.has("--keep")) bump = false;
-else bump = await ask(`Bump ${current} to ${next}?`);
-const version = bump ? next : current;
-const tag = `v${version}`;
-if (read("git", ["tag", "--list", tag])) {
-  fail(`${tag} is already released. Approve a version bump to release again.`);
-}
+run("git", ["fetch", "--quiet", "--tags", "origin"]);
 
 const conf = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
 if (!conf.plugins?.updater?.pubkey) {
   fail("add the update public key to src-tauri/tauri.conf.json first (docs/RELEASING.md).");
 }
+const slug = conf.plugins.updater.endpoints[0].match(/github\.com\/([^/]+\/[^/]+)\//)[1];
 const keyFile = join(homedir(), ".tauri", "inputinsync-updater.key");
-if (local && !process.env.TAURI_SIGNING_PRIVATE_KEY && !existsSync(keyFile)) {
+if (!process.env.TAURI_SIGNING_PRIVATE_KEY && !existsSync(keyFile)) {
   fail(`the update signing key is missing (${keyFile}).`);
 }
-
 // The same certificate every time, kept in this clone's settings, not in the repository.
 let signingIdentity = process.env.APPLE_SIGNING_IDENTITY;
-if (local && process.platform === "darwin" && !signingIdentity) {
-  try {
-    signingIdentity = read("git", ["config", "inputinsync.signingIdentity"]);
-  } catch {
-    fail("set your certificate name: git config inputinsync.signingIdentity \"<name>\"");
+if (!windows && !signingIdentity) {
+  signingIdentity = attempt("git", ["config", "inputinsync.signingIdentity"]);
+  if (!signingIdentity) {
+    fail('set your certificate name: git config inputinsync.signingIdentity "<name>"');
   }
 }
 
-// The notes under [Unreleased] become this version's section.
-const changelog = readFileSync("CHANGELOG.md", "utf8");
-const heading = "## [Unreleased]";
-const start = changelog.indexOf(heading);
-if (start < 0) fail("CHANGELOG.md needs an [Unreleased] section.");
-const after = changelog.slice(start + heading.length);
-const end = after.search(/^## \[/m);
-const notes = (end < 0 ? after : after.slice(0, end)).trim();
-const dated = changelog.includes(`## [${version}]`);
-if (!notes && !dated) fail("write the changes under [Unreleased] in CHANGELOG.md first.");
-if (notes && dated) fail(`CHANGELOG.md already has ${version}; move the new notes into it.`);
+const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+const platform = `${windows ? "windows" : "darwin"}-${arch}`;
+const publishedAssets = (tag) => {
+  const json = attempt("gh", ["release", "view", tag, "--repo", slug, "--json", "assets"]);
+  return json === null ? null : JSON.parse(json).assets.map((a) => a.name);
+};
+// Installer names carry the platform, so they show what a release already has.
+const mine = (name) =>
+  windows ? name.endsWith("-setup.exe") : name.endsWith(".dmg") && name.includes(`_${process.arch === "arm64" ? "aarch64" : "x64"}`);
 
-run("npm", ["run", "verify:prebuild"]);
+const current = JSON.parse(readFileSync("package.json", "utf8")).version;
+const [major, minor, patch] = current.split(".").map(Number);
+const next = `${major}.${minor}.${patch + 1}`;
+const released = publishedAssets(`v${current}`);
+const adding = released !== null && !released.some(mine) && !args.has("--bump");
 
-if (bump) {
-  run("npm", ["version", version, "--no-git-tag-version", "--allow-same-version"]);
-  const replace = (file, pattern, value) => {
-    const text = readFileSync(file, "utf8");
-    if (!pattern.test(text)) fail(`no version found in ${file}.`);
-    writeFileSync(file, text.replace(pattern, value));
-  };
-  replace("src-tauri/tauri.conf.json", /"version": "[^"]+"/, `"version": "${version}"`);
-  replace("Cargo.toml", /^version = "[^"]+"/m, `version = "${version}"`);
-  run("cargo", ["update", "--workspace", "--offline"]);
+console.log(`Current version: ${current}`);
+let version = current;
+let bump = false;
+if (adding) {
+  console.log(`v${current} is published without this computer's installer; adding it.`);
+} else {
+  if (args.has("--bump")) bump = true;
+  else if (!args.has("--keep")) bump = await ask(`Bump ${current} to ${next}?`);
+  version = bump ? next : current;
 }
-if (!dated) {
-  const today = new Date().toISOString().slice(0, 10);
-  writeFileSync(
-    "CHANGELOG.md",
-    changelog.replace(heading, `${heading}\n\n## [${version}] - ${today}`),
-  );
+const tag = `v${version}`;
+if (!adding && publishedAssets(tag) !== null) {
+  fail(`${tag} is already released. Approve a version bump to release again.`);
 }
 
-console.log(read("git", ["status", "--short"]));
-const publish = local ? "build here and publish" : "push for GitHub Actions to publish";
-if (!args.has("--bump") && !args.has("--keep") && !(await ask(`Commit ${tag}, then ${publish}?`))) {
-  fail("stopped before committing. The version and changelog edits are left in place.");
+if (!adding) {
+  // The notes under [Unreleased] become this version's section.
+  const changelog = readFileSync("CHANGELOG.md", "utf8");
+  const heading = "## [Unreleased]";
+  const start = changelog.indexOf(heading);
+  if (start < 0) fail("CHANGELOG.md needs an [Unreleased] section.");
+  const after = changelog.slice(start + heading.length);
+  const end = after.search(/^## \[/m);
+  const notes = (end < 0 ? after : after.slice(0, end)).trim();
+  const dated = changelog.includes(`## [${version}]`);
+  if (!notes && !dated) fail("write the changes under [Unreleased] in CHANGELOG.md first.");
+  if (notes && dated) fail(`CHANGELOG.md already has ${version}; move the new notes into it.`);
+
+  run("npm", ["run", "verify:prebuild"]);
+
+  if (bump) {
+    run("npm", ["version", version, "--no-git-tag-version", "--allow-same-version"]);
+    const replace = (file, pattern, value) => {
+      const text = readFileSync(file, "utf8");
+      if (!pattern.test(text)) fail(`no version found in ${file}.`);
+      writeFileSync(file, text.replace(pattern, value));
+    };
+    replace("src-tauri/tauri.conf.json", /"version": "[^"]+"/, `"version": "${version}"`);
+    replace("Cargo.toml", /^version = "[^"]+"/m, `version = "${version}"`);
+    run("cargo", ["update", "--workspace", "--offline"]);
+  }
+  if (!dated) {
+    const today = new Date().toISOString().slice(0, 10);
+    writeFileSync(
+      "CHANGELOG.md",
+      changelog.replace(heading, `${heading}\n\n## [${version}] - ${today}`),
+    );
+  }
+
+  console.log(read("git", ["status", "--short"]));
+  if (!args.has("--bump") && !args.has("--keep") && !(await ask(`Commit ${tag}, build and publish?`))) {
+    fail("stopped before committing. The version and changelog edits are left in place.");
+  }
+  if (read("git", ["status", "--porcelain"])) {
+    run("git", ["commit", "-am", `chore(release): ${tag}`]);
+  }
+  if (!read("git", ["tag", "--list", tag])) run("git", ["tag", tag]);
+  else if (read("git", ["rev-parse", `${tag}^{commit}`]) !== read("git", ["rev-parse", "HEAD"])) {
+    fail(`the unpublished tag ${tag} points at another commit; delete it first.`);
+  }
+  run("git", ["push", "origin", "main", tag]);
 }
 
-if (read("git", ["status", "--porcelain"])) {
-  run("git", ["commit", "-am", `chore(release): ${tag}`]);
-}
-run("git", ["tag", tag]);
-run("git", ["push", "origin", "main", tag]);
-
-if (!local) {
-  console.log(`${tag} pushed. GitHub Actions builds and publishes it.`);
-  process.exit(0);
-}
+// Build the tagged source from a shared folder: the app records the folder it
+// was built in, which must not name this computer's user.
+const source = join(windows ? "C:\\Users\\Public" : "/Users/Shared", "inputinsync-build");
+if (!existsSync(source)) run("git", ["clone", "--quiet", "--no-hardlinks", root, source]);
+run("git", ["-C", source, "fetch", "--quiet", "--force", "--tags", root]);
+run("git", ["-C", source, "checkout", "--quiet", "--force", "--detach", tag]);
+run("npm", ["ci"], { cwd: source });
 
 const env = { ...process.env };
-if (process.platform === "darwin") env.APPLE_SIGNING_IDENTITY ??= signingIdentity;
+if (!windows) env.APPLE_SIGNING_IDENTITY = signingIdentity;
 env.TAURI_SIGNING_PRIVATE_KEY ??= keyFile;
 env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ??= "";
-// Keep this computer's folder names out of the published binaries.
-env.RUSTFLAGS = [env.RUSTFLAGS, `--remap-path-prefix=${homedir()}=/build`].filter(Boolean).join(" ");
+env.CARGO_ENCODED_RUSTFLAGS = `--remap-path-prefix=${homedir()}=/build`;
+const out = mkdtempSync(join(tmpdir(), "inputinsync-release-"));
+const config = join(out, "updater.json");
+writeFileSync(config, JSON.stringify({ bundle: { createUpdaterArtifacts: true } }));
 run(
   "npx",
-  ["tauri", "build", "--bundles", "app,dmg", "--config", '{"bundle":{"createUpdaterArtifacts":true}}'],
-  { env },
+  ["tauri", "build", "--bundles", windows ? "nsis" : "app,dmg", "--config", config],
+  { cwd: source, env },
 );
 
-const bundle = "target/release/bundle";
-const arch = process.arch === "arm64" ? "aarch64" : "x64";
-const out = mkdtempSync(join(tmpdir(), "inputinsync-release-"));
-mkdirSync(out, { recursive: true });
-const archive = join(out, `InputInSync_${version}_${arch}.app.tar.gz`);
-run("cp", [join(bundle, "macos", "InputInSync.app.tar.gz"), archive]);
-const slug = conf.plugins.updater.endpoints[0].match(/github\.com\/([^/]+\/[^/]+)\//)[1];
-const section = readFileSync("CHANGELOG.md", "utf8").split(`## [${version}]`)[1];
-const body = section.slice(section.indexOf("\n")).split(/^## \[/m)[0].trim();
-const latest = join(out, "latest.json");
-writeFileSync(
-  latest,
-  JSON.stringify(
-    {
-      version,
-      notes: body,
-      pub_date: new Date().toISOString(),
-      platforms: {
-        [`darwin-${arch === "x64" ? "x86_64" : arch}`]: {
-          signature: readFileSync(join(bundle, "macos", "InputInSync.app.tar.gz.sig"), "utf8"),
-          url: `https://github.com/${slug}/releases/download/${tag}/InputInSync_${version}_${arch}.app.tar.gz`,
-        },
-      },
-    },
-    null,
-    2,
-  ),
+const bundle = join(source, "target", "release", "bundle");
+const short = arch === "aarch64" ? "aarch64" : "x64";
+let update; // The file installed apps download.
+const files = [];
+if (windows) {
+  update = join(bundle, "nsis", `InputInSync_${version}_${short}-setup.exe`);
+} else {
+  update = join(out, `InputInSync_${version}_${short}.app.tar.gz`);
+  copyFileSync(join(bundle, "macos", "InputInSync.app.tar.gz"), update);
+  files.push(join(bundle, "dmg", `InputInSync_${version}_${short}.dmg`));
+}
+const signature = readFileSync(
+  windows ? `${update}.sig` : join(bundle, "macos", "InputInSync.app.tar.gz.sig"),
+  "utf8",
 );
-const dmg = join(bundle, "dmg", `InputInSync_${version}_${arch}.dmg`);
-run("gh", ["release", "create", tag, archive, latest, dmg, "--title", `InputInSync ${tag}`, "--notes", body]);
-console.log(`${tag} published. Install it with: bash scripts/install-macos.sh`);
+files.push(update);
+
+const section = readFileSync(join(source, "CHANGELOG.md"), "utf8").split(`## [${version}]`)[1];
+const body = section.slice(section.indexOf("\n")).split(/^## \[/m)[0].trim();
+
+let feed = { version, notes: body, pub_date: new Date().toISOString(), platforms: {} };
+if (adding && released.includes("latest.json")) {
+  run("gh", ["release", "download", tag, "--repo", slug, "--pattern", "latest.json", "--dir", out]);
+  feed = JSON.parse(readFileSync(join(out, "latest.json"), "utf8"));
+}
+const name = update.split(/[\\/]/).pop();
+feed.platforms[platform] = {
+  signature,
+  url: `https://github.com/${slug}/releases/download/${tag}/${name}`,
+};
+const latest = join(out, "latest.json");
+writeFileSync(latest, JSON.stringify(feed, null, 2));
+files.push(latest);
+
+if (adding) {
+  run("gh", ["release", "upload", tag, ...files, "--repo", slug, "--clobber"]);
+} else {
+  const notesFile = join(out, "notes.md");
+  writeFileSync(notesFile, body);
+  run("gh", ["release", "create", tag, ...files, "--repo", slug, "--title", `InputInSync ${tag}`, "--notes-file", notesFile]);
+}
+console.log(`${tag} published for ${platform}.`);
+if (!windows) console.log(`Installer: ${join(bundle, "macos", "InputInSync.app")}`);

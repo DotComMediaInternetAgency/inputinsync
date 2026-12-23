@@ -19,7 +19,7 @@ First public release.
 - Share-only devices: pair a computer for tabs and text without giving it control.
 - Send text to a paired device with its own shortcut.
 - Send the browser tab in front to any paired device, over LAN or Tailscale.
-- Release script, changelog and release workflow.
+- Release script that builds on your own computer, and a changelog.
 
 ### Changed
 
