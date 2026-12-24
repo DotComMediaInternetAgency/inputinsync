@@ -9,13 +9,24 @@ Relative KVM mouse input is applied as points, one per unit of movement, on Reti
 ## 1. Menu Bar & App Lifecycle
 
 - **Menu Bar (`NSStatusItem` via Tauri `TrayIconBuilder`) & Native App Menu**:
-  - Uses monochrome template icon (`tray-template.png`, `icon_templated`) with live `Pointer on this Mac`, `Left`/`Right` edge jump items, `Switch Shortcut` preset submenu, `Launch at Login`, `Pair List & Hub...`, **`Settings...` (`⌘,`)**, `Permission Guide...`, `Copy Mobile Share Link`, `Rotate Mobile QR Token`, `Check for Updates...`, `About`, and `Quit ⌘Q`.
+  - Uses monochrome template icon (`tray-template.png`, `icon_templated`). The menu, built in `src-tauri/src/tray.rs`, is the same on Windows: a **`Devices`** submenu, **`Open InputInSync`**, **`Settings…` (`⌘,`)** and **`Quit InputInSync` (`⌘Q`)**.
+  - `Devices` has one row per paired control device, such as `Left: DCM-ASUS · Standby`. Clicking a `Connected` row moves the pointer there (or back, if it is away); `Standby` rows are disabled. A free left or right position shows an unpaired device as `Not paired`, which opens the main window, or a disabled `Searching…`. **`Add device…`** opens the main window with a device search running. Share-only devices are not listed.
+  - Three items appear only when they apply: **`Bring pointer back from <device>`** while the pointer is on another computer, **`Permission needed…`** while Accessibility or Input Monitoring is missing, and **`Update available…`** while a newer version is available, downloading or ready.
+  - Everything else is in the windows: the switch shortcut, launch at login, updates, permissions and version in Settings; the phone link and its renewal in the main window.
   - Sets the native macOS Application Menu (`InputInSync → About InputInSync`, **`Settings… ⌘,`**, `Hide InputInSync`, `Quit InputInSync ⌘Q`) so `⌘,` opens the unified Settings window consistently.
   - Window `CloseRequested` hides to the Menu Bar rather than quitting background KVM & Mobile services.
   - When the main, Settings, and Permission Guide windows are all hidden, the app hides its Dock icon while leaving the Menu Bar item and KVM & Mobile services active. The native **Hide InputInSync** command also hides the Dock icon. Auxiliary tab and warp windows do not keep the Dock icon visible.
-  - Menu bar restore actions (`Pair List & Hub...`, Settings, and Permission Guide), Dock/app reopen events, and second launches use the shared restore helper. It restores Dock visibility, unhides the app, then unminimizes, shows, and focuses the target window. Failed operations and missing window labels are written to stderr instead of being silently ignored.
+  - Menu bar restore actions (`Open InputInSync`, `Add device…`, `Update available…`, Settings, and `Permission needed…`), Dock/app reopen events, and second launches use the shared restore helper. It restores Dock visibility, unhides the app, then unminimizes, shows, and focuses the target window. Failed operations and missing window labels are written to stderr instead of being silently ignored.
 - **Launch at Login**:
-  - Writes/removes `~/Library/LaunchAgents/com.inputinsync.app.plist` when toggled from the Menu Bar or Hub footer.
+  - macOS 13 and later: `SMAppService.mainApp` (`crates/inputinsync-platform/src/login_mac.rs`), so InputInSync is listed under **Open at Login** in System Settings. macOS 12.3 to 12: a LaunchAgent, `~/Library/LaunchAgents/com.inputinsync.app.plist`, that starts the app with `--login`.
+  - The Settings and main window switches show the status macOS reports, refreshed every 2 seconds. Errors are shown in Settings. When macOS requires approval, Settings shows **Open Login Items**, which opens that page of System Settings.
+  - **Migration**: on macOS 13 and later, a LaunchAgent left by an earlier version is replaced once by a login item, and then removed. The file is only touched if it has InputInSync's label and executable. If launch at login was off in the app, or the agent was switched off in System Settings, nothing is registered. If registering fails, the LaunchAgent stays and Settings shows why.
+  - Launch at login is on by default for a new installation. After that, starting the app or changing another setting never registers it again. Development builds never register.
+- **Start at Login**:
+  - A login start stays in the Menu Bar, without a window or Dock icon. The main window opens if Accessibility or Input Monitoring is missing, and always on a manual start or when the running app is opened again.
+  - All windows are created hidden, and `setup` decides. A login item is recognised by the Apple event that opened the app (`oapp` with `keyAEPropData` = `keyAELaunchedAsLogInItem`), read while the app finishes launching; the LaunchAgent uses the `--login` argument.
+- **App Nap**:
+  - An `NSProcessInfo` activity (`UserInitiatedAllowingIdleSystemSleep`) is held while the app runs, so that input sharing is not delayed in the background. The Mac and its display still sleep as usual.
 - **Canonical Install Destination**:
   - `/Applications/InputInSync.app`.
   - The repository installer replaces the existing bundle and removes legacy hidden rollback copies after verifying the replacement signature.

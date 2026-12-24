@@ -17,8 +17,8 @@ use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use inputinsync_platform::{
-    is_web_url, native_driver, KvmHookCallback, KvmHookEvent, PermissionsStatus, PlatformDriver,
-    PlatformError, Rect, TailnetPeer,
+    is_web_url, native_driver, KvmHookCallback, KvmHookEvent, LoginItemStatus, PermissionsStatus,
+    PlatformDriver, PlatformError, Rect, TailnetPeer,
 };
 use inputinsync_protocol::{
     default_switch_presets, AppHandoffRequest, AppsListPayload, HandoffStatus, HostStatePayload,
@@ -228,6 +228,14 @@ pub struct HubSnapshot {
     pub scan_total: u32,
 }
 
+/// Launch at login as the system has it, and why the last change failed.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginItem {
+    pub status: LoginItemStatus,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PersistedConfig {
     transport_mode: Option<TransportMode>,
@@ -417,6 +425,9 @@ pub struct CoreEngine {
     /// The one pairing request currently waiting for the user.
     pending_approval: Mutex<Option<(u64, oneshot::Sender<bool>)>>,
     next_request_id: AtomicU64,
+    /// No choice about launch at login was saved: a new installation.
+    login_first_run: bool,
+    login_error: Mutex<Option<String>>,
 }
 
 impl CoreEngine {
@@ -481,6 +492,7 @@ impl CoreEngine {
             })
             .collect();
 
+        let login_first_run = cfg.launch_at_login.is_none();
         let mut snap = HubSnapshot {
             device_name,
             host_os,
@@ -547,6 +559,8 @@ impl CoreEngine {
             recording_until: Mutex::new(None),
             pending_approval: Mutex::new(None),
             next_request_id: AtomicU64::new(1),
+            login_first_run,
+            login_error: Mutex::new(None),
         })
     }
 
@@ -1073,7 +1087,6 @@ impl CoreEngine {
     pub fn set_preferences(
         &self,
         remote_unlock: bool,
-        launch_at_login: bool,
         clipboard_sync: Option<bool>,
         warp_sound: Option<bool>,
         shared_control: Option<bool>,
@@ -1081,13 +1094,8 @@ impl CoreEngine {
         warp_volume: Option<u8>,
         match_pointer_speed: Option<bool>,
     ) -> HubSnapshot {
-        // Tests must not rewrite the real login item.
-        if cfg!(not(test)) {
-            let _ = self.driver.set_launch_at_login(launch_at_login);
-        }
         let mut s = self.state.write().unwrap();
         s.remote_unlock = remote_unlock;
-        s.launch_at_login = launch_at_login;
         if let Some(c) = clipboard_sync {
             s.clipboard_sync = c;
         }
@@ -1159,27 +1167,80 @@ impl CoreEngine {
         self.kvm.lock().unwrap().idle()
     }
 
-    pub fn toggle_launch_at_login(&self) -> HubSnapshot {
-        let next = !self.state.read().unwrap().launch_at_login;
-        let _ = self.driver.set_launch_at_login(next);
-        let mut s = self.state.write().unwrap();
-        s.launch_at_login = next;
-        self.persist(&s);
-        s.clone()
+    /// Whether the system starts the app at login. Where the system cannot say,
+    /// this is the saved choice.
+    pub fn login_item(&self) -> LoginItem {
+        // Tests must not depend on the real login item.
+        let reported = if cfg!(test) {
+            None
+        } else {
+            self.driver.login_item_status()
+        };
+        let saved = if self.state.read().unwrap().launch_at_login {
+            LoginItemStatus::On
+        } else {
+            LoginItemStatus::Off
+        };
+        LoginItem {
+            status: reported.unwrap_or(saved),
+            error: self.login_error.lock().unwrap().clone(),
+        }
     }
 
-    pub fn jump_pointer_to_edge(self: &Arc<Self>, edge: ScreenEdge) -> HubSnapshot {
-        let target = self
-            .state
-            .read()
-            .unwrap()
-            .peers
-            .iter()
-            .find(|p| p.connected && p.paired && p.edge == edge)
-            .map(|p| p.id.clone());
-        if let Some(id) = target {
-            self.with_kvm(|kvm, ctx| kvm.toggle(Some(&id), ctx));
+    pub fn set_launch_at_login(&self, enabled: bool) -> LoginItem {
+        // Tests must not rewrite the real login item.
+        let result = if cfg!(test) {
+            Ok(())
+        } else {
+            self.driver.set_launch_at_login(enabled)
+        };
+        self.finish_login_change(result, enabled)
+    }
+
+    /// Moves an earlier version's login item over, or sets the default up.
+    fn prepare_login_item(&self) {
+        let wanted = self.state.read().unwrap().launch_at_login;
+        let result = self.driver.prepare_login_item(self.login_first_run, wanted);
+        self.finish_login_change(result, wanted);
+    }
+
+    /// Keeps the error for the UI and saves the choice that is now in effect.
+    fn finish_login_change(&self, result: Result<(), PlatformError>, wanted: bool) -> LoginItem {
+        let error = result.err().map(|e| e.to_string());
+        if let Some(error) = &error {
+            eprintln!("InputInSync: launch at login: {error}");
         }
+        let failed = error.is_some();
+        *self.login_error.lock().unwrap() = error;
+        {
+            let mut s = self.state.write().unwrap();
+            if !failed {
+                s.launch_at_login = wanted;
+            }
+        }
+        let item = self.login_item();
+        let mut s = self.state.write().unwrap();
+        // Blocked in System Settings is still wanted here.
+        s.launch_at_login = item.status != LoginItemStatus::Off;
+        self.persist(&s);
+        item
+    }
+
+    /// Moves the pointer to a connected device, or back if it is away.
+    pub fn jump_pointer_to_peer(self: &Arc<Self>, peer_id: &str) -> HubSnapshot {
+        self.with_kvm(|kvm, ctx| {
+            if ctx.peers.iter().any(|p| p.id == peer_id) {
+                kvm.toggle(Some(peer_id), ctx)
+            } else {
+                Vec::new()
+            }
+        });
+        self.snapshot()
+    }
+
+    /// Brings the pointer back to this device if it is on another one.
+    pub fn bring_pointer_back(self: &Arc<Self>) -> HubSnapshot {
+        self.with_kvm(|kvm, ctx| kvm.bring_back(ctx));
         self.snapshot()
     }
 
@@ -2582,9 +2643,10 @@ pub async fn serve_kvm_peer_network(engine: Arc<CoreEngine>, kvm_port: u16, disc
     tokio::spawn(forward_to_peers(Arc::clone(&engine), rx));
 
     *engine.screens.write().unwrap() = engine.driver.screens();
-    // The UI shows launch-at-login as on by default, so make that true.
-    if !cfg!(debug_assertions) && engine.state.read().unwrap().launch_at_login {
-        let _ = engine.driver.set_launch_at_login(true);
+    engine.driver.stay_responsive();
+    // Development builds must not become the login item.
+    if !cfg!(debug_assertions) {
+        engine.prepare_login_item();
     }
 
     let hook_engine = Arc::clone(&engine);
@@ -3334,6 +3396,26 @@ mod tests {
     }
 
     #[test]
+    fn launch_at_login_changes_only_when_asked() {
+        let engine = CoreEngine::new(7444);
+        assert!(engine.login_first_run, "nothing was saved");
+        assert_eq!(
+            engine.set_launch_at_login(false).status,
+            LoginItemStatus::Off
+        );
+        engine.set_preferences(false, None, None, None, None, None, None);
+        assert_eq!(engine.login_item().status, LoginItemStatus::Off);
+
+        // A failure is reported and leaves the choice as it was.
+        let failed = Err(PlatformError::Failed("no".into()));
+        let item = engine.finish_login_change(failed, true);
+        assert_eq!(item.status, LoginItemStatus::Off);
+        assert!(item.error.is_some());
+        let item = engine.set_launch_at_login(true);
+        assert_eq!((item.status, item.error), (LoginItemStatus::On, None));
+    }
+
+    #[test]
     fn warp_sound_defaults_on_and_persists_backward_compatibly() {
         let cfg: PersistedConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.warp_sound, None);
@@ -3341,8 +3423,7 @@ mod tests {
         let engine = CoreEngine::new(7444);
         assert!(engine.snapshot().warp_sound);
 
-        let updated =
-            engine.set_preferences(true, true, Some(true), Some(false), None, None, None, None);
+        let updated = engine.set_preferences(true, Some(true), Some(false), None, None, None, None);
         assert_eq!(updated.edge_resistance, EdgeResistance::Medium);
         assert_eq!(updated.warp_volume, 100);
         assert!(updated.shared_control, "shared control is on by default");

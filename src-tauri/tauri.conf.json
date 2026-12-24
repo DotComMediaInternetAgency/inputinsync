@@ -19,7 +19,8 @@
         "height": 660,
         "resizable": false,
         "decorations": true,
-        "center": true
+        "center": true,
+        "visible": false
       },
       {
         "label": "permissions-guide",

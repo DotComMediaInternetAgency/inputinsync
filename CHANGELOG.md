@@ -14,10 +14,15 @@ and go up by `0.0.1` only when a release is approved.
 
 ### Fixed
 
+- Launch at login stays off once you turn it off in System Settings. Starting the app or changing another setting no longer turns it back on.
+- On macOS, the system no longer slows InputInSync down in the background (App Nap). The Mac and its display still sleep as usual.
 - On macOS, the pointer no longer crawls or loses movement when another computer controls it.
 
 ### Changed
 
+- A shorter Menu Bar and System Tray menu: a **Devices** list with live status, **Open InputInSync**, **Settings…** and **Quit InputInSync**. Bringing the pointer back, missing permissions and updates appear only when they apply. The other items are in the main window and Settings.
+- On macOS 13 and later, InputInSync is listed under **Open at Login** in System Settings. An existing setting is moved over once. Settings shows the real status and any problem.
+- On macOS, InputInSync starts quietly in the Menu Bar at login, and opens its window only if a permission is missing.
 - On macOS, closing or hiding the last primary window removes the Dock icon while InputInSync keeps running from the Menu Bar. Reopening a window restores the Dock icon.
 
 ## [0.1.0] - 2026-12-23

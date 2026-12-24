@@ -1,6 +1,5 @@
 use std::ffi::c_void;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
@@ -25,8 +24,9 @@ use core_graphics::window::{
 use inputinsync_protocol::{ActiveAppInfo, AppHandoffRequest, HandoffStatus, ScreenRegion};
 
 use crate::{
-    HandoffOutcome, KvmHookCallback, KvmHookEvent, PermissionGuideContext, PermissionsStatus,
-    PlatformDriver, PlatformError, Rect, ScreenShot, TailnetPeer,
+    login_mac, HandoffOutcome, KvmHookCallback, KvmHookEvent, LoginItemStatus,
+    PermissionGuideContext, PermissionsStatus, PlatformDriver, PlatformError, Rect, ScreenShot,
+    TailnetPeer,
 };
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -952,36 +952,27 @@ impl PlatformDriver for MacOsDriver {
     }
 
     fn set_launch_at_login(&self, enabled: bool) -> Result<(), PlatformError> {
-        let Some(home) = std::env::var_os("HOME") else {
-            return Ok(());
-        };
-        let dir = PathBuf::from(home).join("Library/LaunchAgents");
-        let plist = dir.join("com.inputinsync.app.plist");
-        if enabled {
-            std::fs::create_dir_all(&dir).map_err(|e| PlatformError::Failed(e.to_string()))?;
-            let exe = std::env::current_exe()
-                .ok()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| {
-                    "/Applications/InputInSync.app/Contents/MacOS/inputinsync".into()
-                });
-            let content = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>com.inputinsync.app</string>
-  <key>ProgramArguments</key><array><string>{exe}</string></array>
-  <key>RunAtLoad</key><true/>
-</dict>
-</plist>
-"#
-            );
-            std::fs::write(&plist, content).map_err(|e| PlatformError::Failed(e.to_string()))?;
-        } else if plist.exists() {
-            let _ = std::fs::remove_file(&plist);
-        }
-        Ok(())
+        login_mac::set(enabled)
+    }
+
+    fn login_item_status(&self) -> Option<LoginItemStatus> {
+        Some(login_mac::status())
+    }
+
+    fn prepare_login_item(&self, first_run: bool, wanted: bool) -> Result<(), PlatformError> {
+        login_mac::prepare(first_run, wanted)
+    }
+
+    fn open_login_items(&self) -> Result<(), PlatformError> {
+        login_mac::open_settings()
+    }
+
+    fn launched_at_login(&self) -> bool {
+        login_mac::launched_at_login()
+    }
+
+    fn stay_responsive(&self) {
+        login_mac::prevent_app_nap();
     }
 
     fn get_clipboard_text(&self) -> Option<String> {

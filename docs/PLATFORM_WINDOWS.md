@@ -9,7 +9,7 @@ This document covers all Windows-specific APIs, permissions, and behaviors for *
 - **System Tray (`Shell_NotifyIcon` via Tauri `TrayIconBuilder`)**:
   - Uses `tray-windows.png` (derived from `brand/symbol/inputinsync-symbol-dark.png`) and hides to the Windows System Tray on `CloseRequested`, keeping KVM, clipboard sync, and Mobile Remote active in the background.
   - Tray restore actions use the shared restore helper to unminimize, show, and focus the target window; failures and missing window labels are written to stderr.
-  - Exposes identical menu items to macOS (`Pointer on this PC`, `Left`/`Right` edge jump slots, `Switch Shortcut` preset submenu, `Launch at Login`, `Pair List & Hub...`, **`Settings...` (`Ctrl+,`)**, `Permission Guide...`, `Copy Mobile Share Link`, `Rotate Mobile QR Token`, `Check for Updates...`, `About`, `Quit`).
+  - Exposes the same menu as macOS: a `Devices` submenu with live rows and `Add device…`, `Open InputInSync`, **`Settings…` (`Ctrl+,`)** and `Quit InputInSync` (`Ctrl+Q`), plus `Bring pointer back from <device>` while the pointer is away and `Update available…` when there is one. `Permission needed…` never appears, as Windows needs no permissions.
 - **Run at Startup**:
   - Managed via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` through the Registry API (`RegSetKeyValueW` / `RegDeleteKeyValueW`), with the executable path quoted.
 - **Links**:

@@ -1,64 +1,24 @@
 mod tab_window;
+mod tray;
 mod update;
 mod warp;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use inputinsync_core::{
     serve_kvm_peer_network, serve_mobile_controller, CoreEngine, EdgeResistance, HubSnapshot,
-    SavedSeconds, ShortcutCheck, ShortcutSlot, StatsSnapshot, TabPicker, TabSettings,
+    LoginItem, SavedSeconds, ShortcutCheck, ShortcutSlot, StatsSnapshot, TabPicker, TabSettings,
     TransportMode, UpdateSettings,
 };
-use inputinsync_platform::PermissionGuideContext;
-use inputinsync_protocol::{default_switch_presets, AppHandoffRequest, ScreenEdge, SwitchTrigger};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::tray::TrayIconBuilder;
+use inputinsync_platform::{PermissionGuideContext, PermissionsStatus};
+use inputinsync_protocol::{AppHandoffRequest, SwitchTrigger};
+#[cfg(target_os = "macos")]
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, LogicalPosition, Manager, State, WindowEvent};
 
 struct AppState(Arc<CoreEngine>);
-
-struct TrayHandles {
-    pointer: MenuItem<tauri::Wry>,
-    left: MenuItem<tauri::Wry>,
-    right: MenuItem<tauri::Wry>,
-    preset_items: Vec<(String, SwitchTrigger, CheckMenuItem<tauri::Wry>)>,
-    launch_login: CheckMenuItem<tauri::Wry>,
-}
-
-fn format_edge_label(snap: &HubSnapshot, edge: ScreenEdge, prefix: &str) -> String {
-    match snap.peers.iter().find(|p| p.edge == edge && !p.share_only) {
-        Some(p) if p.connected => format!("{prefix}: {} (Connected)", p.name),
-        Some(p) => format!("{prefix}: {} (Standby)", p.name),
-        None => format!("{prefix}: Searching for devices..."),
-    }
-}
-
-fn refresh_tray(handles: &TrayHandles, snap: &HubSnapshot) {
-    let pointer_label = match snap
-        .active_pointer_peer_id
-        .as_ref()
-        .and_then(|id| snap.peers.iter().find(|p| &p.id == id))
-    {
-        Some(p) => format!("Pointer on {}", p.name),
-        None => format!(
-            "Pointer on this {}",
-            if snap.host_os == "macos" { "Mac" } else { "PC" }
-        ),
-    };
-    let _ = handles.pointer.set_text(pointer_label);
-    let _ = handles
-        .left
-        .set_text(format_edge_label(snap, ScreenEdge::Left, "Left"));
-    let _ = handles
-        .right
-        .set_text(format_edge_label(snap, ScreenEdge::Right, "Right"));
-    for (_, trigger, item) in &handles.preset_items {
-        let _ = item.set_checked(trigger == &snap.switch_trigger);
-    }
-    let _ = handles.launch_login.set_checked(snap.launch_at_login);
-}
 
 #[tauri::command]
 fn get_stats(day_starts: Vec<u64>, state: State<'_, AppState>) -> StatsSnapshot {
@@ -215,7 +175,6 @@ fn set_double_click_window(ms: u16, state: State<'_, AppState>) -> HubSnapshot {
 #[allow(clippy::too_many_arguments)]
 fn set_preferences(
     remote_unlock: bool,
-    launch_at_login: bool,
     clipboard_sync: Option<bool>,
     warp_sound: Option<bool>,
     shared_control: Option<bool>,
@@ -226,7 +185,6 @@ fn set_preferences(
 ) -> HubSnapshot {
     state.0.set_preferences(
         remote_unlock,
-        launch_at_login,
         clipboard_sync,
         warp_sound,
         shared_control,
@@ -234,6 +192,22 @@ fn set_preferences(
         warp_volume,
         match_pointer_speed,
     )
+}
+
+// These ask the system, which can take a moment, so they stay off the main thread.
+#[tauri::command(async)]
+fn get_login_item(state: State<'_, AppState>) -> LoginItem {
+    state.0.login_item()
+}
+
+#[tauri::command(async)]
+fn set_launch_at_login(enabled: bool, state: State<'_, AppState>) -> LoginItem {
+    state.0.set_launch_at_login(enabled)
+}
+
+#[tauri::command(async)]
+fn open_login_items(state: State<'_, AppState>) -> Result<(), String> {
+    state.0.driver.open_login_items().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -329,6 +303,27 @@ fn request_permission(kind: String, state: State<'_, AppState>) -> Result<(), St
         .map_err(|e| e.to_string())
 }
 
+/// Asks for the first permission that sharing input still needs.
+fn ask_for_missing_permission(app: &AppHandle) {
+    let driver = &app.state::<AppState>().0.driver;
+    let accessibility = driver.permissions_status().accessibility;
+    let kind = if accessibility {
+        "input_monitoring"
+    } else {
+        "all"
+    };
+    if let Err(error) = driver.request_permissions(kind) {
+        eprintln!("InputInSync: failed to ask for {kind}: {error}");
+    }
+    if accessibility {
+        // The guide covers Accessibility; the hub explains Input Monitoring.
+        restore_window_logged(app, "main", "tray menu");
+    } else {
+        position_guide_window(app, &driver.permission_guide_context());
+        restore_window_logged(app, "permissions-guide", "tray menu");
+    }
+}
+
 #[tauri::command]
 fn open_permission_guide(
     kind: String,
@@ -422,6 +417,11 @@ fn restore_window_logged(app: &AppHandle, label: &str, source: &str) {
     if let Err(error) = restore_window(app, label) {
         eprintln!("InputInSync: failed to restore {label} window from {source}: {error}");
     }
+}
+
+/// A login stays in the background, unless the user has something to fix.
+fn starts_hidden(at_login: bool, permissions: &PermissionsStatus) -> bool {
+    at_login && permissions.accessibility && permissions.input_monitoring
 }
 
 /// Keeps the hub in front while someone is waiting for an answer. Windows may
@@ -550,181 +550,14 @@ pub fn run() {
             });
 
             let snap = poll_engine.snapshot();
-            let pointer =
-                MenuItem::with_id(app, "pointer", "Pointer on this Mac", false, None::<&str>)?;
-            let left = MenuItem::with_id(
-                app,
-                "jump_left",
-                "Left: Searching for devices...",
-                true,
-                None::<&str>,
-            )?;
-            let right = MenuItem::with_id(
-                app,
-                "jump_right",
-                "Right: Searching for devices...",
-                true,
-                None::<&str>,
-            )?;
-
-            let mut preset_items = Vec::new();
-            for preset in default_switch_presets() {
-                let checked = preset.trigger == snap.switch_trigger;
-                let item = CheckMenuItem::with_id(
-                    app,
-                    format!("preset:{}", preset.id),
-                    &preset.label,
-                    true,
-                    checked,
-                    None::<&str>,
-                )?;
-                preset_items.push((preset.id, preset.trigger, item));
-            }
-            let preset_refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = preset_items
-                .iter()
-                .map(|(_, _, item)| item as &dyn tauri::menu::IsMenuItem<tauri::Wry>)
-                .collect();
-            let switch_submenu = Submenu::with_items(app, "Switch Shortcut", true, &preset_refs)?;
-
-            let launch_login = CheckMenuItem::with_id(
-                app,
-                "launch_login",
-                "Launch at Login",
-                true,
-                snap.launch_at_login,
-                None::<&str>,
-            )?;
-            let pair_list =
-                MenuItem::with_id(app, "pair_list", "Pair List & Hub...", true, None::<&str>)?;
-            let settings_item =
-                MenuItem::with_id(app, "settings", "Settings...", true, Some("CmdOrCtrl+,"))?;
-            let perm_guide =
-                MenuItem::with_id(app, "perm_guide", "Permission Guide...", true, None::<&str>)?;
-            let copy_link = MenuItem::with_id(
-                app,
-                "copy_link",
-                "Copy Mobile Share Link",
-                true,
-                None::<&str>,
-            )?;
-            let rotate_item =
-                MenuItem::with_id(app, "rotate", "Rotate Mobile QR Token", true, None::<&str>)?;
-            let updates_item =
-                MenuItem::with_id(app, "updates", "Check for Updates...", true, None::<&str>)?;
-            let about_item = MenuItem::with_id(
-                app,
-                "about",
-                format!("About InputInSync (v{})", app.package_info().version),
-                false,
-                None::<&str>,
-            )?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, Some("CmdOrCtrl+Q"))?;
-
-            let sep1 = PredefinedMenuItem::separator(app)?;
-            let sep2 = PredefinedMenuItem::separator(app)?;
-            let sep3 = PredefinedMenuItem::separator(app)?;
-
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &pointer,
-                    &left,
-                    &right,
-                    &sep1,
-                    &switch_submenu,
-                    &launch_login,
-                    &sep2,
-                    &pair_list,
-                    &settings_item,
-                    &perm_guide,
-                    &copy_link,
-                    &rotate_item,
-                    &updates_item,
-                    &about_item,
-                    &sep3,
-                    &quit_item,
-                ],
-            )?;
-
-            let handles = Arc::new(Mutex::new(TrayHandles {
-                pointer,
-                left,
-                right,
-                preset_items,
-                launch_login,
-            }));
-            refresh_tray(&handles.lock().unwrap(), &snap);
-
-            let tray = TrayIconBuilder::new()
-                .menu(&menu)
-                .tooltip("InputInSync — KVM & Mobile Remote");
-
-            #[cfg(target_os = "macos")]
-            let tray = tray.icon_templated(tauri::include_image!("./icons/tray-template.png"));
-            #[cfg(not(target_os = "macos"))]
-            let tray = tray.icon(tauri::include_image!("./icons/tray-windows.png"));
-
-            let event_handles = Arc::clone(&handles);
-            tray.on_menu_event(move |app, event| {
-                let state = app.state::<AppState>();
-                let id = event.id.as_ref();
-                if let Some(preset_id) = id.strip_prefix("preset:") {
-                    let s = state.0.apply_switch_preset(preset_id);
-                    refresh_tray(&event_handles.lock().unwrap(), &s);
-                    return;
-                }
-                match id {
-                    "settings" => {
-                        show_settings_window(app);
-                    }
-                    "perm_guide" => {
-                        let _ = state.0.driver.request_permissions("all");
-                        let ctx = state.0.driver.permission_guide_context();
-                        position_guide_window(app, &ctx);
-                        restore_window_logged(app, "permissions-guide", "tray menu");
-                    }
-                    "pair_list" | "updates" => {
-                        restore_window_logged(app, "main", "tray menu");
-                        if id == "updates" {
-                            tauri::async_runtime::spawn(update::check(app.clone(), true));
-                        }
-                    }
-                    "jump_left" => {
-                        let s = state.0.jump_pointer_to_edge(ScreenEdge::Left);
-                        refresh_tray(&event_handles.lock().unwrap(), &s);
-                    }
-                    "jump_right" => {
-                        let s = state.0.jump_pointer_to_edge(ScreenEdge::Right);
-                        refresh_tray(&event_handles.lock().unwrap(), &s);
-                    }
-                    "launch_login" => {
-                        let s = state.0.toggle_launch_at_login();
-                        refresh_tray(&event_handles.lock().unwrap(), &s);
-                    }
-                    "copy_link" => {
-                        let url = state.0.snapshot().share_url;
-                        let _ = state.0.driver.set_clipboard_text(&url);
-                    }
-                    "rotate" => {
-                        let _ = state.0.rotate_token();
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
-                }
-            })
-            .build(app)?;
+            tray::create(app.handle(), &snap)?;
 
             #[cfg(target_os = "macos")]
             {
                 let app_about = PredefinedMenuItem::about(app, Some("About InputInSync"), None)?;
                 let app_sep1 = PredefinedMenuItem::separator(app)?;
-                let app_settings = MenuItem::with_id(
-                    app,
-                    "app_settings",
-                    "Settings...",
-                    true,
-                    Some("CmdOrCtrl+,"),
-                )?;
+                let app_settings =
+                    MenuItem::with_id(app, "app_settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
                 let app_sep2 = PredefinedMenuItem::separator(app)?;
                 let app_hide = MenuItem::with_id(
                     app,
@@ -758,7 +591,6 @@ pub fn run() {
                 });
             }
 
-            let sync_handles = Arc::clone(&handles);
             let sync_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -772,11 +604,19 @@ pub fn run() {
                         show_pairing_request(&sync_app, request.is_some());
                     }
                     shown_request = request;
-                    refresh_tray(&sync_handles.lock().unwrap(), &s);
+                    tray::refresh(&sync_app, &s);
                 }
             });
 
             update::start(app.handle().clone());
+
+            let at_login = app.state::<AppState>().0.driver.launched_at_login();
+            if starts_hidden(at_login, &snap.permissions) {
+                // The windows are hidden already; only the Dock icon is left.
+                update_dock_visibility(app.handle());
+            } else {
+                restore_window_logged(app.handle(), "main", "launch");
+            }
 
             Ok(())
         })
@@ -804,6 +644,9 @@ pub fn run() {
             set_shortcut_recording,
             set_double_click_window,
             set_preferences,
+            get_login_item,
+            set_launch_at_login,
+            open_login_items,
             set_pointer_speed,
             set_scroll_settings,
             open_accessibility_settings,
@@ -850,4 +693,32 @@ pub fn run() {
                 restore_window_logged(_app, label, "reopen");
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_login_with_its_permissions_starts_hidden() {
+        let granted = PermissionsStatus {
+            accessibility: true,
+            screen_recording: false,
+            input_monitoring: true,
+        };
+        assert!(starts_hidden(true, &granted));
+        assert!(!starts_hidden(false, &granted));
+        for missing in [
+            PermissionsStatus {
+                accessibility: false,
+                ..granted
+            },
+            PermissionsStatus {
+                input_monitoring: false,
+                ..granted
+            },
+        ] {
+            assert!(!starts_hidden(true, &missing));
+        }
+    }
 }

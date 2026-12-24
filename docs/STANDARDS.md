@@ -31,13 +31,14 @@ Every core feature must be implemented behind shared abstractions so macOS and W
    - Unit tests in `crates/inputinsync-core` must guard `config_path()` with `#[cfg(not(test))]` so automated tests never read or overwrite the user's real `config.json`.
 3. **Menu Bar & System Tray Parity (`src-tauri/src/lib.rs`)**:
    - Both macOS (`NSStatusItem`) and Windows (`Shell_NotifyIcon`) must expose the exact same menu hierarchy:
-     - `Pointer on this Mac/PC` (live status)
-     - `Left:` / `Right:` edge slots (click-to-jump)
-     - `Switch Shortcut` preset submenu (`default_switch_presets()`)
-     - `Launch at Login` (checkable, backed by OS startup registration)
-     - `Pair List & Hub...`, `Settings...` (`CmdOrCtrl+,`), `Permission Guide...`, `Copy Mobile Share Link`, `Rotate Mobile QR Token`, `Check for Updates...`, `About`, `Quit`
+     - `Bring pointer back from <device>`, only while the pointer is away
+     - `Devices` submenu: one live row per paired control device (click a connected one to jump), `Searching…` for a free left or right side, and `Add device…`
+     - `Permission needed…` and `Update available…`, only when they apply
+     - `Open InputInSync`, `Settings…` (`CmdOrCtrl+,`), `Quit InputInSync` (`CmdOrCtrl+Q`)
+   - Keep other actions in the windows, not the menu. Change the menu only on the main thread (`tray::refresh`), and only where it differs.
+   - Launch at login shows what the system reports (`PlatformDriver::login_item_status`). Never turn it on again at startup or when another setting changes; only a new installation or an old macOS LaunchAgent may register it.
    - On macOS, also wire the native Application Menu (`InputInSync → Settings… ⌘,`) to the same unified `settings` window (`?view=settings`).
-   - Menu Bar / System Tray also includes **`Permission Guide...`** on macOS (`permissions-guide` always-on-top window) for guided TCC onboarding beside System Settings.
+   - `Permission needed…` opens the always-on-top `permissions-guide` window on macOS for guided TCC onboarding beside System Settings, or the main window when only Input Monitoring is missing.
    - Closing any window (`WindowEvent::CloseRequested`) must always hide to the Menu Bar / System Tray rather than terminating background KVM or mobile services. All paths that reveal a window must use the shared restore helper in `src-tauri/src/lib.rs` to unminimize, show, then focus; report missing labels and platform operation errors instead of discarding them.
    - On macOS, the app must be unhidden before a hidden window is shown, and Dock/app reopen events must use the shared restore helper.
    - On macOS, hide the Dock icon when the main, Settings, and Permission Guide windows are all hidden. Keep the Menu Bar item and services active, and restore Dock visibility before restoring a window. Native Hide follows the same behavior; auxiliary tab and warp windows do not control Dock visibility.

@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[cfg(target_os = "macos")]
+mod login_mac;
+#[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 mod screen_mac;
@@ -28,6 +30,46 @@ pub enum PlatformError {
 pub struct HandoffOutcome {
     pub status: HandoffStatus,
     pub message: String,
+}
+
+/// Whether the system starts InputInSync at login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginItemStatus {
+    On,
+    Off,
+    /// Asked for, but switched off in the system's own settings.
+    NeedsApproval,
+}
+
+/// What to do about launch at login when the app starts on macOS 13 or later.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoginStartup {
+    /// The user's choice stands, whatever it is.
+    Leave,
+    Register,
+    /// Replace the old LaunchAgent, with a login item if it was in use.
+    Migrate {
+        register: bool,
+    },
+}
+
+/// `old_agent` is whether the system still allows the LaunchAgent of an earlier
+/// version, if there is one.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn login_startup(
+    first_run: bool,
+    wanted: bool,
+    old_agent: Option<bool>,
+) -> LoginStartup {
+    match old_agent {
+        Some(allowed) => LoginStartup::Migrate {
+            register: wanted && allowed,
+        },
+        None if first_run && wanted => LoginStartup::Register,
+        None => LoginStartup::Leave,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
@@ -275,6 +317,29 @@ pub trait PlatformDriver: Send + Sync {
     fn request_permissions(&self, kind: &str) -> Result<(), PlatformError>;
     fn permission_guide_context(&self) -> PermissionGuideContext;
     fn set_launch_at_login(&self, enabled: bool) -> Result<(), PlatformError>;
+    /// What the system reports, or `None` where only the saved choice is known.
+    fn login_item_status(&self) -> Option<LoginItemStatus> {
+        None
+    }
+    /// Runs once per start, before the login item is shown. `first_run` is a new
+    /// installation and `wanted` the saved choice.
+    fn prepare_login_item(&self, _first_run: bool, wanted: bool) -> Result<(), PlatformError> {
+        if wanted {
+            self.set_launch_at_login(true)?;
+        }
+        Ok(())
+    }
+    /// Opens the system's list of login items.
+    fn open_login_items(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    /// Whether the system started the app at login and it should stay in the
+    /// background. Call it on the main thread while the app starts.
+    fn launched_at_login(&self) -> bool {
+        false
+    }
+    /// Keeps the system from slowing the app down while it is in the background.
+    fn stay_responsive(&self) {}
     fn get_clipboard_text(&self) -> Option<String>;
     fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError>;
     fn start_kvm_hook(&self, callback: KvmHookCallback) -> Result<(), PlatformError>;
@@ -543,6 +608,21 @@ pub fn native_driver() -> Box<dyn PlatformDriver> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_at_login_is_never_turned_back_on() {
+        // An update from a version with a LaunchAgent moves it once.
+        let migrate = |register| LoginStartup::Migrate { register };
+        assert_eq!(login_startup(false, true, Some(true)), migrate(true));
+        // Off in the app, or off in System Settings, stays off.
+        assert_eq!(login_startup(false, false, Some(true)), migrate(false));
+        assert_eq!(login_startup(false, true, Some(false)), migrate(false));
+        // Later starts change nothing, even if the login item was removed.
+        assert_eq!(login_startup(false, true, None), LoginStartup::Leave);
+        assert_eq!(login_startup(false, false, None), LoginStartup::Leave);
+        // On by default for a new installation.
+        assert_eq!(login_startup(true, true, None), LoginStartup::Register);
+    }
 
     #[test]
     fn warp_wind_audio_is_soft_bounded_and_valid_wav() {

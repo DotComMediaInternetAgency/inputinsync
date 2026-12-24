@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { LoginItemToggle } from "./LoginItem";
 import Toggle from "./Toggle";
 import UpdateBanner, { useUpdateStatus } from "./UpdateBanner";
 import Statistics, { TabBar, type Tab } from "./Statistics";
@@ -95,7 +96,6 @@ interface HubSnapshot {
   peers: PeerDevice[];
   activePointerPeerId: string | null;
   remoteUnlock: boolean;
-  launchAtLogin: boolean;
   switchTrigger: SwitchTrigger;
   secondaryHotkey: SwitchTrigger;
   tabSend: { shortcut: SwitchTrigger; textShortcut: SwitchTrigger };
@@ -176,7 +176,6 @@ const FALLBACK_STATE: HubSnapshot = {
   peers: [],
   activePointerPeerId: null,
   remoteUnlock: true,
-  launchAtLogin: true,
   switchTrigger: DEFAULT_PRESETS[0].trigger,
   secondaryHotkey: DEFAULT_PRESETS[5].trigger,
   tabSend: { shortcut: { kind: "disabled" }, textShortcut: { kind: "disabled" } },
@@ -246,6 +245,8 @@ export default function App() {
   const [typeAddress, setTypeAddress] = useState(false);
   const [uiError, setUiError] = useState<string | null>(null);
   const [viewingStats, setViewingStats] = useState(false);
+  // Counts requests from the tray menu, each of which undoes "Later".
+  const [updateAsked, setUpdateAsked] = useState(0);
 
   useEffect(() => {
     const sync = () => {
@@ -257,6 +258,24 @@ export default function App() {
     const timer = setInterval(sync, hub.scanning ? 300 : 1000);
     return () => clearInterval(timer);
   }, [hub.scanning]);
+
+  // The tray menu opens this window at the right place.
+  useEffect(() => {
+    const target = window as { __hub?: (action: string) => void };
+    target.__hub = (action) => {
+      if (action === "showUpdate") setUpdateAsked((n) => n + 1);
+      if (action !== "addDevice") return;
+      setViewingStats(false);
+      setTypeAddress(false);
+      setShowAddPeer(true);
+      callTauri<HubSnapshot>("scan_network").then((res) => {
+        if (res) setHub(res);
+      });
+    };
+    return () => {
+      delete target.__hub;
+    };
+  }, []);
 
   const connectedCount = hub.peers.filter((p) => p.connected).length;
   // Devices for keyboard and mouse, apart from those that only take tabs and text.
@@ -395,7 +414,6 @@ export default function App() {
   const handleUpdatePrefs = async (
     patch: Partial<{
       remoteUnlock: boolean;
-      launchAtLogin: boolean;
       clipboardSync: boolean;
       warpSound: boolean;
       sharedControl: boolean;
@@ -405,7 +423,6 @@ export default function App() {
   ) => {
     const res = await callTauri<HubSnapshot>("set_preferences", {
       remoteUnlock: patch.remoteUnlock ?? hub.remoteUnlock,
-      launchAtLogin: patch.launchAtLogin ?? hub.launchAtLogin,
       clipboardSync: patch.clipboardSync ?? hub.clipboardSync,
       warpSound: patch.warpSound ?? hub.warpSound,
       sharedControl: patch.sharedControl ?? hub.sharedControl,
@@ -507,7 +524,7 @@ export default function App() {
         transport={hub.transportMode}
         onSelect={selectTab}
       />
-      <UpdateBanner status={update} />
+      <UpdateBanner key={updateAsked} status={update} />
       </div>
 
       {showStats ? (
@@ -1211,10 +1228,7 @@ export default function App() {
             <Toggle checked={hub.remoteUnlock} onChange={(remoteUnlock) => handleUpdatePrefs({ remoteUnlock })} />
             <span className="text-body-sm text-dark-on-surface">Remote unlock</span>
           </label>
-          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-            <Toggle checked={hub.launchAtLogin} onChange={(launchAtLogin) => handleUpdatePrefs({ launchAtLogin })} />
-            <span className="text-body-sm text-dark-on-surface">Launch at login</span>
-          </label>
+          <LoginItemToggle />
         </div>
       </footer>
         </>

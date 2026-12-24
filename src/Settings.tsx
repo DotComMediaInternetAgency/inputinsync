@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Cloud, EthernetPort, ShieldCheck } from "lucide-react";
 import TabSendSettings, { type TabSettings } from "./TabSendSettings";
+import { LoginItemSetting } from "./LoginItem";
 import Toggle from "./Toggle";
 import PointerScrollSettings, { type PointerPeer } from "./PointerScrollSettings";
 import ShortcutRecorder from "./ShortcutRecorder";
@@ -26,7 +27,6 @@ interface HubSnapshot {
   tailscaleAddress: string;
   port: number;
   remoteUnlock: boolean;
-  launchAtLogin: boolean;
   switchTrigger: SwitchTrigger;
   secondaryHotkey: SwitchTrigger;
   doubleClickWindowMs: number;
@@ -74,7 +74,6 @@ export default function Settings() {
   const updatePrefs = (
     patch: Partial<{
       remoteUnlock: boolean;
-      launchAtLogin: boolean;
       clipboardSync: boolean;
       warpSound: boolean;
       sharedControl: boolean;
@@ -85,7 +84,6 @@ export default function Settings() {
   ) => {
     invoke<HubSnapshot>("set_preferences", {
       remoteUnlock: patch.remoteUnlock ?? hub.remoteUnlock,
-      launchAtLogin: patch.launchAtLogin ?? hub.launchAtLogin,
       clipboardSync: patch.clipboardSync ?? hub.clipboardSync,
       warpSound: patch.warpSound ?? hub.warpSound,
       sharedControl: patch.sharedControl ?? hub.sharedControl,
@@ -145,10 +143,7 @@ export default function Settings() {
       {/* General */}
       <section className="rounded-lg bg-dark-surface-container border border-dark-outline-variant p-3 flex flex-col gap-2.5">
         <h2 className="text-label-md text-dark-on-surface-variant">General</h2>
-        <label className="flex items-center justify-between text-body-md cursor-pointer">
-          <span>Launch at login</span>
-          <Toggle checked={hub.launchAtLogin} onChange={(launchAtLogin) => updatePrefs({ launchAtLogin })} />
-        </label>
+        <LoginItemSetting />
         <label className="flex items-center justify-between text-body-md cursor-pointer">
           <span>Remote unlock helper</span>
           <Toggle checked={hub.remoteUnlock} onChange={(remoteUnlock) => updatePrefs({ remoteUnlock })} />

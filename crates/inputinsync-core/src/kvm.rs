@@ -563,6 +563,14 @@ impl Kvm {
         out
     }
 
+    /// Brings the pointer back if it is away, and never sends it out.
+    pub fn bring_back(&mut self, ctx: &Ctx) -> Vec<Action> {
+        if self.remote.is_none() {
+            return Vec::new();
+        }
+        self.toggle(None, ctx)
+    }
+
     /// Handles local input. Returns whether to hide it from this device.
     pub fn on_local(
         &mut self,
@@ -1246,6 +1254,18 @@ mod tests {
                 Tally::Switch(Method::Shortcut),
             ]
         );
+    }
+
+    #[test]
+    fn bringing_the_pointer_back_never_sends_it_out() {
+        let right = peer(ScreenEdge::Right);
+        let mut kvm = Kvm::default();
+        assert!(kvm.bring_back(&ctx(&right)).is_empty());
+        assert!(kvm.remote.is_none());
+        kvm.toggle(None, &ctx(&right));
+        assert!(kvm.remote.is_some());
+        assert!(!kvm.bring_back(&ctx(&right)).is_empty());
+        assert!(kvm.remote.is_none());
     }
 
     #[test]

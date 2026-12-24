@@ -56,6 +56,14 @@ impl Updates {
         status
     }
 
+    /// Whether there is a newer version, ready or on its way.
+    pub fn available(&self) -> bool {
+        matches!(
+            self.status.lock().unwrap().stage,
+            Stage::Available | Stage::Downloading | Stage::Ready
+        )
+    }
+
     fn set(&self, stage: Stage, message: Option<String>) {
         let mut status = self.status.lock().unwrap();
         status.stage = stage;
