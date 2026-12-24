@@ -6,8 +6,8 @@
   the current version.
 - A bump is always `+0.0.1` (for example `0.1.0` → `0.1.1`). Anything larger happens only when
   the owner names the version.
-- A released version is not released again or overwritten, unless the owner explicitly asks to
-  replace it; otherwise the next release needs a bump.
+- A released version is rebuilt and its current computer's assets are overwritten by default
+  when no bump is requested. Use `--bump` only when the owner approves the next version.
 - Ask before bumping. An agent asks the owner in chat; the script asks in the terminal.
 
 The version lives in `package.json`, `package-lock.json`, `Cargo.toml` (workspace), `Cargo.lock`
@@ -39,8 +39,8 @@ old update key or interface built in. The script also refuses to publish a build
 key.
 
 **Both platforms.** The owner may release from either macOS or Windows. Release on one computer,
-then pull the resulting `main` and tag on the other and run the same script: it sees the published
-version lacks that computer's installer and adds it to the same release and feed. The second
+then pull the resulting `main` and tag on the other and run the same script: it rebuilds that
+computer's installer and replaces its asset and the shared update feed in the same release. The second
 computer needs the same update signing key and `gh` signed in. The private key and shared
 passphrase are maintained in the owner's pCloud Tauri key inventory under
 `P:\#DCM-DEVELOPMENT\02-SYNC-DATA\TAURI-KEYS`; the app-specific key is in its `InputInSync`
@@ -49,9 +49,9 @@ clone-local `inputinsync.signingPassphraseFile` Git setting to the protected
 `SIGNING-PASSPHRASE.txt` path. Never copy either secret into this repository.
 
 When asked to build, install and release on Windows, use the current version unless the owner
-explicitly approves a bump. Run `node scripts/release.mjs --keep` to publish the current version
-when it is not already released. If macOS has already published that version, running the script
-on Windows adds the Windows installer to the existing release and update feed. Then install with
+explicitly approves a bump. Run `node scripts/release.mjs --keep` to rebuild and overwrite the
+current release assets without prompting. If macOS has already published that version, running the
+script on Windows replaces the Windows installer and update feed in the existing release. Then install with
 `powershell -ExecutionPolicy Bypass -File scripts/install-windows.ps1` and the installer path
 shown by the release build. The install script verifies and launches the installed app.
 

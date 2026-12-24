@@ -7,8 +7,8 @@
 // --bump   raise the version by 0.0.1 without asking
 // --keep   release the current version without asking
 //
-// If the current version is already published without this computer's installer
-// (Windows after macOS, say), the script adds it to that release.
+// If the current version is already published, the script overwrites this
+// computer's assets in that release unless --bump was requested.
 
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -98,24 +98,24 @@ const current = JSON.parse(readFileSync("package.json", "utf8")).version;
 const [major, minor, patch] = current.split(".").map(Number);
 const next = `${major}.${minor}.${patch + 1}`;
 const released = publishedAssets(`v${current}`);
-const adding = released !== null && !args.has("--bump");
+const overwrite = released !== null && !args.has("--bump");
 
 console.log(`Current version: ${current}`);
 let version = current;
 let bump = false;
-if (adding) {
-  console.log(`v${current} is published without this computer's installer; adding it.`);
+if (overwrite) {
+  console.log(`v${current} already exists; rebuilding and overwriting this computer's release assets.`);
 } else {
   if (args.has("--bump")) bump = true;
   else if (!args.has("--keep")) bump = await ask(`Bump ${current} to ${next}?`);
   version = bump ? next : current;
 }
 const tag = `v${version}`;
-if (!adding && publishedAssets(tag) !== null) {
+if (!overwrite && publishedAssets(tag) !== null) {
   fail(`${tag} is already released. Use its existing release to add or replace this platform, or approve --bump.`);
 }
 
-if (!adding) {
+if (!overwrite) {
   // The notes under [Unreleased] become this version's section.
   const changelog = readFileSync("CHANGELOG.md", "utf8");
   const heading = "## [Unreleased]";
@@ -219,7 +219,7 @@ const section = readFileSync(join(source, "CHANGELOG.md"), "utf8").split(`## [${
 const body = section.slice(section.indexOf("\n")).split(/^## \[/m)[0].trim();
 
 let feed = { version, notes: body, pub_date: new Date().toISOString(), platforms: {} };
-if (adding && released.includes("latest.json")) {
+if (overwrite && released.includes("latest.json")) {
   run("gh", ["release", "download", tag, "--repo", slug, "--pattern", "latest.json", "--dir", out]);
   feed = JSON.parse(readFileSync(join(out, "latest.json"), "utf8"));
 }
@@ -232,7 +232,7 @@ const latest = join(out, "latest.json");
 writeFileSync(latest, JSON.stringify(feed, null, 2));
 files.push(latest);
 
-if (adding) {
+if (overwrite) {
   const old = publishedAssets(tag) || [];
   const replace = old.filter((asset) => mine(asset) || asset === "latest.json");
   for (const asset of replace) {
