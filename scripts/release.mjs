@@ -235,7 +235,9 @@ files.push(latest);
 if (adding) {
   const old = publishedAssets(tag) || [];
   const replace = old.filter((asset) => mine(asset) || asset === "latest.json");
-  if (replace.length) run("gh", ["release", "delete-asset", tag, ...replace, "--repo", slug, "--yes"]);
+  for (const asset of replace) {
+    run("gh", ["release", "delete-asset", tag, asset, "--repo", slug, "--yes"]);
+  }
   run("gh", ["release", "upload", tag, ...files, "--repo", slug, "--clobber"]);
 } else {
   const notesFile = join(out, "notes.md");
