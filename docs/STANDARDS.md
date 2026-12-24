@@ -32,7 +32,7 @@ Every core feature must be implemented behind shared abstractions so macOS and W
 3. **Menu Bar & System Tray Parity (`src-tauri/src/lib.rs`)**:
    - Both macOS (`NSStatusItem`) and Windows (`Shell_NotifyIcon`) must expose the exact same menu hierarchy:
      - `Bring pointer back from <device>`, only while the pointer is away
-     - One live row per paired control device (click a connected one to jump), or what was found while none is paired
+     - One live row per paired control device (click a connected one to jump), or what was found while none is paired, then `Add device…`
      - `Permission needed…` and `Update available…`, only when they apply
      - `Open InputInSync`, `Quick Settings` (four switches), `Mobile Remote`, `Settings…` (`CmdOrCtrl+,`), `Help`, `Quit InputInSync` (`CmdOrCtrl+Q`)
    - Keep other actions in the windows, not the menu. Change the menu only on the main thread (`tray::refresh`), and only where it differs.

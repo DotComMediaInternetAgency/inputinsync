@@ -20,7 +20,7 @@ and go up by `0.0.1` only when a release is approved.
 
 ### Changed
 
-- A tidier Menu Bar and System Tray menu: device status at the top, with **Quick Settings**, **Mobile Remote** and **Help** submenus. Bringing the pointer back, missing permissions and updates appear only when they apply. The switch shortcut is now only in the main window and Settings.
+- A tidier Menu Bar and System Tray menu: device status and **Add device…** at the top, with **Quick Settings**, **Mobile Remote** and **Help** submenus. Bringing the pointer back, missing permissions and updates appear only when they apply. The switch shortcut is now only in the main window and Settings.
 - On macOS 13 and later, InputInSync is listed under **Open at Login** in System Settings. An existing setting is moved over once. Settings shows the real status and any problem.
 - On macOS, InputInSync starts quietly in the Menu Bar at login, and opens its window only if a permission is missing.
 - On macOS, closing or hiding the last primary window removes the Dock icon while InputInSync keeps running from the Menu Bar. Reopening a window restores the Dock icon.

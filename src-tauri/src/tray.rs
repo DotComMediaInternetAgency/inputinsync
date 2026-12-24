@@ -33,6 +33,7 @@ enum Entry {
     BringBack,
     /// The row with this index.
     Device(usize),
+    AddDevice,
     Permission,
     Update,
     Open,
@@ -92,7 +93,7 @@ impl Model {
             entries.extend([Entry::BringBack, Entry::Separator]);
         }
         entries.extend((0..self.devices.len()).map(Entry::Device));
-        entries.push(Entry::Separator);
+        entries.extend([Entry::AddDevice, Entry::Separator]);
         if self.permission_needed {
             entries.push(Entry::Permission);
         }
@@ -167,6 +168,7 @@ pub struct Tray {
     warp_sound: CheckMenuItem<Wry>,
     launch_at_login: CheckMenuItem<Wry>,
     bring_back: MenuItem<Wry>,
+    add_device: MenuItem<Wry>,
     permission: MenuItem<Wry>,
     update: MenuItem<Wry>,
     open: MenuItem<Wry>,
@@ -229,6 +231,7 @@ impl Tray {
             warp_sound,
             launch_at_login,
             bring_back: item("bring_back", "", None)?,
+            add_device: item("add_device", "Add device…", None)?,
             permission: item("permission", "Permission needed…", None)?,
             update: item("update", "Update available…", None)?,
             open: item("open", "Open InputInSync", None)?,
@@ -282,6 +285,7 @@ impl Tray {
                 let item: &dyn IsMenuItem<Wry> = match entry {
                     Entry::BringBack => &self.bring_back,
                     Entry::Device(index) => &shown.rows[index],
+                    Entry::AddDevice => &self.add_device,
                     Entry::Permission => &self.permission,
                     Entry::Update => &self.update,
                     Entry::Open => &self.open,
@@ -407,6 +411,7 @@ fn on_click(app: &AppHandle, id: &str) {
             open_hub(app, Some("showUpdate"));
             tauri::async_runtime::spawn(update::check(app.clone(), true));
         }
+        "add_device" => open_hub(app, Some("addDevice")),
         "permission" => crate::ask_for_missing_permission(app),
         "update" => open_hub(app, Some("showUpdate")),
         "open" => open_hub(app, None),
@@ -483,6 +488,7 @@ mod tests {
         };
         let usual = [
             Device(0),
+            AddDevice,
             Separator,
             Open,
             QuickSettings,
@@ -497,9 +503,9 @@ mod tests {
         model.away = Some("ASUS".into());
         model.permission_needed = true;
         model.update_available = true;
-        let mut all = vec![BringBack, Separator, Device(0), Separator];
+        let mut all = vec![BringBack, Separator, Device(0), AddDevice, Separator];
         all.extend([Permission, Update, Separator]);
-        all.extend(&usual[2..]);
+        all.extend(&usual[3..]);
         assert_eq!(model.entries(), all);
     }
 }
