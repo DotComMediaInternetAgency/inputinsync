@@ -1,10 +1,11 @@
 //! The Menu Bar (macOS) and System Tray (Windows) menu, the same on both.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use inputinsync_core::{HubSnapshot, PeerDevice};
-use inputinsync_protocol::ScreenEdge;
-use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use inputinsync_platform::LoginItemStatus;
+use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, Wry};
 
@@ -30,13 +31,26 @@ struct DeviceRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Entry {
     BringBack,
-    Devices,
+    /// The row with this index.
+    Device(usize),
     Permission,
     Update,
     Open,
+    QuickSettings,
+    MobileRemote,
     Settings,
+    Help,
     Quit,
     Separator,
+}
+
+/// The switches under Quick Settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Switches {
+    shared_control: bool,
+    clipboard_sync: bool,
+    warp_sound: bool,
+    launch_at_login: bool,
 }
 
 /// Everything the menu shows.
@@ -47,10 +61,11 @@ struct Model {
     devices: Vec<DeviceRow>,
     permission_needed: bool,
     update_available: bool,
+    switches: Switches,
 }
 
 impl Model {
-    fn new(snap: &HubSnapshot, update_available: bool) -> Self {
+    fn new(snap: &HubSnapshot, update_available: bool, launch_at_login: bool) -> Self {
         let away = snap.active_pointer_peer_id.as_ref().map(|id| {
             let peer = snap.peers.iter().find(|p| &p.id == id);
             peer.map_or_else(|| "the other computer".into(), |p| p.name.clone())
@@ -62,6 +77,12 @@ impl Model {
             permission_needed: !snap.permissions.accessibility
                 || !snap.permissions.input_monitoring,
             update_available,
+            switches: Switches {
+                shared_control: snap.shared_control,
+                clipboard_sync: snap.clipboard_sync,
+                warp_sound: snap.warp_sound,
+                launch_at_login,
+            },
         }
     }
 
@@ -70,7 +91,8 @@ impl Model {
         if self.away.is_some() {
             entries.extend([Entry::BringBack, Entry::Separator]);
         }
-        entries.extend([Entry::Devices, Entry::Separator]);
+        entries.extend((0..self.devices.len()).map(Entry::Device));
+        entries.push(Entry::Separator);
         if self.permission_needed {
             entries.push(Entry::Permission);
         }
@@ -80,50 +102,52 @@ impl Model {
         if self.permission_needed || self.update_available {
             entries.push(Entry::Separator);
         }
-        entries.extend([Entry::Open, Entry::Settings, Entry::Separator, Entry::Quit]);
+        entries.extend([
+            Entry::Open,
+            Entry::QuickSettings,
+            Entry::MobileRemote,
+            Entry::Separator,
+            Entry::Settings,
+            Entry::Help,
+            Entry::Separator,
+            Entry::Quit,
+        ]);
         entries
     }
 }
 
-/// One row per paired device, or per free position on the left and right.
+/// One row per paired device, or what was found while there is none.
 fn device_rows(peers: &[PeerDevice]) -> Vec<DeviceRow> {
-    let mut rows = Vec::new();
-    for (edge, side) in [
-        (ScreenEdge::Left, "Left"),
-        (ScreenEdge::Right, "Right"),
-        (ScreenEdge::Top, "Top"),
-        (ScreenEdge::Bottom, "Bottom"),
-    ] {
-        let here = |paired| {
-            peers
-                .iter()
-                .filter(move |p| p.edge == edge && !p.share_only && p.paired == paired)
-        };
-        let before = rows.len();
-        rows.extend(here(true).map(|p| DeviceRow {
-            label: format!(
-                "{side}: {} · {}",
-                p.name,
-                if p.connected { "Connected" } else { "Standby" }
-            ),
-            action: if p.connected {
-                RowAction::Jump(p.id.clone())
+    let row = |peer: &PeerDevice, status: &str, action| DeviceRow {
+        label: format!("{} · {status}", peer.name),
+        action,
+    };
+    // Devices for tabs and text only are no place for the pointer.
+    let (paired, new): (Vec<_>, Vec<_>) = peers
+        .iter()
+        .filter(|p| !p.share_only)
+        .partition(|p| p.paired);
+    let mut rows: Vec<_> = paired
+        .into_iter()
+        .map(|p| {
+            if p.connected {
+                row(p, "Connected", RowAction::Jump(p.id.clone()))
             } else {
-                RowAction::None
-            },
-        }));
-        if rows.len() == before {
-            rows.extend(here(false).map(|p| DeviceRow {
-                label: format!("{side}: {} · Not paired", p.name),
-                action: RowAction::Pair,
-            }));
-        }
-        if rows.len() == before && matches!(edge, ScreenEdge::Left | ScreenEdge::Right) {
-            rows.push(DeviceRow {
-                label: format!("{side}: Searching…"),
-                action: RowAction::None,
-            });
-        }
+                row(p, "Standby", RowAction::None)
+            }
+        })
+        .collect();
+    if rows.is_empty() {
+        rows.extend(
+            new.into_iter()
+                .map(|p| row(p, "Not paired", RowAction::Pair)),
+        );
+    }
+    if rows.is_empty() {
+        rows.push(DeviceRow {
+            label: "Searching for devices…".into(),
+            action: RowAction::None,
+        });
     }
     rows
 }
@@ -135,30 +159,82 @@ struct Shown {
 
 pub struct Tray {
     menu: Menu<Wry>,
-    devices: Submenu<Wry>,
+    quick_settings: Submenu<Wry>,
+    mobile_remote: Submenu<Wry>,
+    help: Submenu<Wry>,
+    shared_control: CheckMenuItem<Wry>,
+    clipboard_sync: CheckMenuItem<Wry>,
+    warp_sound: CheckMenuItem<Wry>,
+    launch_at_login: CheckMenuItem<Wry>,
     bring_back: MenuItem<Wry>,
     permission: MenuItem<Wry>,
     update: MenuItem<Wry>,
     open: MenuItem<Wry>,
     settings: MenuItem<Wry>,
     quit: MenuItem<Wry>,
+    /// What the system last said about launch at login. Asking takes a moment,
+    /// so that is never done on the main thread.
+    login: AtomicBool,
     /// Only touched on the main thread, so menu clicks never wait for it.
     shown: Mutex<Shown>,
 }
 
 impl Tray {
-    fn new(app: &AppHandle) -> tauri::Result<Self> {
+    fn new(app: &AppHandle, login: bool) -> tauri::Result<Self> {
         let item =
             |id: &str, text: &str, key: Option<&str>| MenuItem::with_id(app, id, text, true, key);
+        let switch =
+            |id: &str, text: &str| CheckMenuItem::with_id(app, id, text, true, false, None::<&str>);
+        let shared_control = switch("shared_control", "Shared keyboard and mouse")?;
+        let clipboard_sync = switch("clipboard_sync", "Clipboard sync")?;
+        let warp_sound = switch("warp_sound", "Border warp sound")?;
+        let launch_at_login = switch("launch_at_login", "Launch at login")?;
+        let version = format!("Version {}", app.package_info().version);
         Ok(Self {
             menu: Menu::new(app)?,
-            devices: Submenu::new(app, "Devices", true)?,
+            quick_settings: Submenu::with_items(
+                app,
+                "Quick Settings",
+                true,
+                &[
+                    &shared_control,
+                    &clipboard_sync,
+                    &warp_sound,
+                    &PredefinedMenuItem::separator(app)?,
+                    &launch_at_login,
+                ],
+            )?,
+            mobile_remote: Submenu::with_items(
+                app,
+                "Mobile Remote",
+                true,
+                &[
+                    &item("copy_link", "Copy share link", None)?,
+                    &item("rotate_token", "Rotate QR token", None)?,
+                ],
+            )?,
+            help: Submenu::with_items(
+                app,
+                "Help",
+                true,
+                &[
+                    &item("permission_guide", "Permission Guide…", None)?,
+                    &item("check_updates", "Check for Updates…", None)?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &MenuItem::with_id(app, "version", version, false, None::<&str>)?,
+                ],
+            )?,
+            shared_control,
+            clipboard_sync,
+            warp_sound,
+            launch_at_login,
             bring_back: item("bring_back", "", None)?,
             permission: item("permission", "Permission needed…", None)?,
             update: item("update", "Update available…", None)?,
             open: item("open", "Open InputInSync", None)?,
             settings: item("settings", "Settings…", Some("CmdOrCtrl+,"))?,
             quit: item("quit", "Quit InputInSync", Some("CmdOrCtrl+Q"))?,
+            login: AtomicBool::new(login),
             shown: Mutex::new(Shown {
                 model: Model::default(),
                 rows: Vec::new(),
@@ -168,6 +244,18 @@ impl Tray {
 
     /// Changes only what differs, so that an open menu stays usable.
     fn apply(&self, app: &AppHandle, model: Model) -> tauri::Result<()> {
+        // A click flips the check mark by itself, even if the change then fails,
+        // so these are compared with the menu and not with the last model.
+        for (item, on) in [
+            (&self.shared_control, model.switches.shared_control),
+            (&self.clipboard_sync, model.switches.clipboard_sync),
+            (&self.warp_sound, model.switches.warp_sound),
+            (&self.launch_at_login, model.switches.launch_at_login),
+        ] {
+            if item.is_checked()? != on {
+                item.set_checked(on)?;
+            }
+        }
         let mut shown = self.shown.lock().unwrap();
         if shown.model == model {
             return Ok(());
@@ -176,36 +264,31 @@ impl Tray {
             self.bring_back
                 .set_text(format!("Bring pointer back from {name}"))?;
         }
-        if shown.rows.len() == model.devices.len() {
-            for (item, row) in shown.rows.iter().zip(&model.devices) {
+        for (index, row) in model.devices.iter().enumerate() {
+            let enabled = row.action != RowAction::None;
+            if let Some(item) = shown.rows.get(index) {
                 item.set_text(&row.label)?;
-                item.set_enabled(row.action != RowAction::None)?;
-            }
-        } else {
-            while self.devices.remove_at(0)?.is_some() {}
-            shown.rows.clear();
-            for (index, row) in model.devices.iter().enumerate() {
-                let enabled = row.action != RowAction::None;
+                item.set_enabled(enabled)?;
+            } else {
                 let id = format!("{DEVICE}{index}");
                 let item = MenuItem::with_id(app, id, &row.label, enabled, None::<&str>)?;
-                self.devices.append(&item)?;
                 shown.rows.push(item);
             }
-            self.devices.append(&PredefinedMenuItem::separator(app)?)?;
-            let add = MenuItem::with_id(app, "add_device", "Add device…", true, None::<&str>)?;
-            self.devices.append(&add)?;
         }
         let entries = model.entries();
-        if self.menu.items()?.is_empty() || shown.model.entries() != entries {
+        if shown.model.entries() != entries {
             while self.menu.remove_at(0)?.is_some() {}
             for entry in entries {
                 let item: &dyn IsMenuItem<Wry> = match entry {
                     Entry::BringBack => &self.bring_back,
-                    Entry::Devices => &self.devices,
+                    Entry::Device(index) => &shown.rows[index],
                     Entry::Permission => &self.permission,
                     Entry::Update => &self.update,
                     Entry::Open => &self.open,
+                    Entry::QuickSettings => &self.quick_settings,
+                    Entry::MobileRemote => &self.mobile_remote,
                     Entry::Settings => &self.settings,
+                    Entry::Help => &self.help,
                     Entry::Quit => &self.quit,
                     Entry::Separator => &PredefinedMenuItem::separator(app)?,
                 };
@@ -225,8 +308,8 @@ impl Tray {
 
 /// Builds the icon and its menu. Call it on the main thread.
 pub fn create(app: &AppHandle, snap: &HubSnapshot) -> tauri::Result<()> {
-    let tray = Tray::new(app)?;
-    tray.apply(app, Model::new(snap, false))?;
+    let tray = Tray::new(app, snap.launch_at_login)?;
+    tray.apply(app, Model::new(snap, false, snap.launch_at_login))?;
 
     let icon = TrayIconBuilder::new()
         .menu(&tray.menu)
@@ -245,13 +328,55 @@ pub fn create(app: &AppHandle, snap: &HubSnapshot) -> tauri::Result<()> {
 /// Safe to call from any thread.
 pub fn refresh(app: &AppHandle, snap: &HubSnapshot) {
     let updates = app.state::<update::Updates>();
-    let model = Model::new(snap, updates.available());
+    let login = app.state::<Tray>().login.load(Ordering::Relaxed);
+    let model = Model::new(snap, updates.available(), login);
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Err(error) = handle.state::<Tray>().apply(&handle, model) {
             eprintln!("InputInSync: failed to update the tray menu: {error}");
         }
     });
+}
+
+/// Asks the system about launch at login. Not for the main thread.
+pub fn refresh_login(app: &AppHandle) {
+    let status = app.state::<AppState>().0.login_item().status;
+    let tray = app.state::<Tray>();
+    tray.login
+        .store(status == LoginItemStatus::On, Ordering::Relaxed);
+}
+
+/// Switches launch at login, and shows where to fix it if that did not work.
+fn toggle_login(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let engine = &app.state::<AppState>().0;
+        let enable = engine.login_item().status != LoginItemStatus::On;
+        let item = engine.set_launch_at_login(enable);
+        refresh_login(&app);
+        refresh(&app, &engine.snapshot());
+        if item.error.is_some() || item.status == LoginItemStatus::NeedsApproval {
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || show_settings_window(&handle));
+        }
+    });
+}
+
+/// Flips one preference and leaves the others as they are.
+fn toggle_preference(app: &AppHandle, id: &str) {
+    let engine = &app.state::<AppState>().0;
+    let now = engine.snapshot();
+    let flip = |name: &str, on: bool| (id == name).then_some(!on);
+    let next = engine.set_preferences(
+        now.remote_unlock,
+        flip("clipboard_sync", now.clipboard_sync),
+        flip("warp_sound", now.warp_sound),
+        flip("shared_control", now.shared_control),
+        None,
+        None,
+        None,
+    );
+    refresh(app, &next);
 }
 
 fn on_click(app: &AppHandle, id: &str) {
@@ -266,7 +391,22 @@ fn on_click(app: &AppHandle, id: &str) {
     }
     match id {
         "bring_back" => refresh(app, &engine.bring_pointer_back()),
-        "add_device" => open_hub(app, Some("addDevice")),
+        "shared_control" | "clipboard_sync" | "warp_sound" => toggle_preference(app, id),
+        "launch_at_login" => toggle_login(app),
+        "copy_link" => {
+            let url = engine.snapshot().share_url;
+            if let Err(error) = engine.driver.set_clipboard_text(&url) {
+                eprintln!("InputInSync: failed to copy the share link: {error}");
+            }
+        }
+        "rotate_token" => {
+            engine.rotate_token();
+        }
+        "permission_guide" => crate::show_permission_guide(app),
+        "check_updates" => {
+            open_hub(app, Some("showUpdate"));
+            tauri::async_runtime::spawn(update::check(app.clone(), true));
+        }
         "permission" => crate::ask_for_missing_permission(app),
         "update" => open_hub(app, Some("showUpdate")),
         "open" => open_hub(app, None),
@@ -291,11 +431,11 @@ fn open_hub(app: &AppHandle, action: Option<&str>) {
 mod tests {
     use super::*;
 
-    fn peer(name: &str, edge: &str, paired: bool, connected: bool, share: bool) -> PeerDevice {
+    fn peer(name: &str, paired: bool, connected: bool, share_only: bool) -> PeerDevice {
         serde_json::from_value(serde_json::json!({
-            "id": format!("id-{name}"), "name": name, "os": "windows", "edge": edge,
+            "id": format!("id-{name}"), "name": name, "os": "windows", "edge": "Left",
             "connected": connected, "paired": paired, "address": "", "latencyMs": 0,
-            "resolution": "", "shareOnly": share,
+            "resolution": "", "shareOnly": share_only,
         }))
         .unwrap()
     }
@@ -307,51 +447,59 @@ mod tests {
 
     #[test]
     fn device_rows_show_status_and_only_connected_ones_move_the_pointer() {
+        let shared = peer("ONUR", true, true, true);
+        let new = peer("New", false, false, false);
         assert_eq!(
             rows(&[
-                peer("ASUS", "Left", true, false, false),
-                // Tabs and text only, so it is no place for the pointer.
-                peer("ONUR", "Right", true, true, true),
+                peer("ASUS", true, false, false),
+                peer("Shelf", true, true, false),
+                shared.clone(),
+                new.clone(),
             ]),
             [
-                ("Left: ASUS · Standby".into(), RowAction::None),
-                ("Right: Searching…".into(), RowAction::None),
+                ("ASUS · Standby".into(), RowAction::None),
+                (
+                    "Shelf · Connected".into(),
+                    RowAction::Jump("id-Shelf".into())
+                ),
             ]
         );
         assert_eq!(
-            rows(&[
-                peer("ASUS", "Left", true, true, false),
-                peer("New", "Right", false, false, false),
-                peer("Shelf", "Top", true, false, false),
-            ]),
-            [
-                (
-                    "Left: ASUS · Connected".into(),
-                    RowAction::Jump("id-ASUS".into())
-                ),
-                ("Right: New · Not paired".into(), RowAction::Pair),
-                ("Top: Shelf · Standby".into(), RowAction::None),
-            ]
+            rows(&[shared.clone(), new]),
+            [("New · Not paired".into(), RowAction::Pair)]
+        );
+        assert_eq!(
+            rows(&[shared]),
+            [("Searching for devices…".into(), RowAction::None)]
         );
     }
 
     #[test]
     fn optional_items_appear_only_when_needed() {
         use Entry::*;
-        let mut model = Model::default();
-        assert_eq!(
-            model.entries(),
-            [Devices, Separator, Open, Settings, Separator, Quit]
-        );
+        let mut model = Model {
+            devices: device_rows(&[]),
+            ..Model::default()
+        };
+        let usual = [
+            Device(0),
+            Separator,
+            Open,
+            QuickSettings,
+            MobileRemote,
+            Separator,
+            Settings,
+            Help,
+            Separator,
+            Quit,
+        ];
+        assert_eq!(model.entries(), usual);
         model.away = Some("ASUS".into());
         model.permission_needed = true;
         model.update_available = true;
-        assert_eq!(
-            model.entries(),
-            [
-                BringBack, Separator, Devices, Separator, Permission, Update, Separator, Open,
-                Settings, Separator, Quit
-            ]
-        );
+        let mut all = vec![BringBack, Separator, Device(0), Separator];
+        all.extend([Permission, Update, Separator]);
+        all.extend(&usual[2..]);
+        assert_eq!(model.entries(), all);
     }
 }

@@ -303,25 +303,28 @@ fn request_permission(kind: String, state: State<'_, AppState>) -> Result<(), St
         .map_err(|e| e.to_string())
 }
 
+/// Opens the guide beside System Settings.
+fn show_permission_guide(app: &AppHandle) {
+    let driver = &app.state::<AppState>().0.driver;
+    if let Err(error) = driver.request_permissions("all") {
+        eprintln!("InputInSync: failed to ask for permissions: {error}");
+    }
+    position_guide_window(app, &driver.permission_guide_context());
+    restore_window_logged(app, "permissions-guide", "tray menu");
+}
+
 /// Asks for the first permission that sharing input still needs.
 fn ask_for_missing_permission(app: &AppHandle) {
     let driver = &app.state::<AppState>().0.driver;
-    let accessibility = driver.permissions_status().accessibility;
-    let kind = if accessibility {
-        "input_monitoring"
-    } else {
-        "all"
-    };
-    if let Err(error) = driver.request_permissions(kind) {
-        eprintln!("InputInSync: failed to ask for {kind}: {error}");
+    if !driver.permissions_status().accessibility {
+        show_permission_guide(app);
+        return;
     }
-    if accessibility {
-        // The guide covers Accessibility; the hub explains Input Monitoring.
-        restore_window_logged(app, "main", "tray menu");
-    } else {
-        position_guide_window(app, &driver.permission_guide_context());
-        restore_window_logged(app, "permissions-guide", "tray menu");
+    if let Err(error) = driver.request_permissions("input_monitoring") {
+        eprintln!("InputInSync: failed to ask for Input Monitoring: {error}");
     }
+    // The guide covers Accessibility; the hub explains Input Monitoring.
+    restore_window_logged(app, "main", "tray menu");
 }
 
 #[tauri::command]
@@ -595,6 +598,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 let mut shown_request = None;
+                let mut ticks = 0u32;
                 loop {
                     tick.tick().await;
                     let s = poll_engine.snapshot();
@@ -604,6 +608,11 @@ pub fn run() {
                         show_pairing_request(&sync_app, request.is_some());
                     }
                     shown_request = request;
+                    // It can change in the system's own settings.
+                    if ticks.is_multiple_of(3) {
+                        tray::refresh_login(&sync_app);
+                    }
+                    ticks = ticks.wrapping_add(1);
                     tray::refresh(&sync_app, &s);
                 }
             });
