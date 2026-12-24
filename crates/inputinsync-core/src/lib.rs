@@ -17,8 +17,8 @@ use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use inputinsync_platform::{
-    is_web_url, native_driver, KvmHookCallback, KvmHookEvent, LoginItemStatus, PermissionsStatus,
-    PlatformDriver, PlatformError, Rect, TailnetPeer,
+    is_web_url, native_driver, AppInputCallback, KvmHookCallback, KvmHookEvent, LoginItemStatus,
+    PermissionsStatus, PlatformDriver, PlatformError, Rect, TailnetPeer,
 };
 use inputinsync_protocol::{
     default_switch_presets, AppHandoffRequest, AppsListPayload, HandoffStatus, HostStatePayload,
@@ -40,8 +40,10 @@ mod shortcuts;
 mod stats;
 mod tabs;
 
-use kvm::{clean_keys, opposite, translate_key, wire_keys, Action, Ctx, Kvm, PeerView};
-pub use kvm::{KeyMap, WarpEffect};
+use kvm::{
+    clean_keys, opposite, translate_key, windows_keys, wire_keys, Action, Ctx, Kvm, PeerView,
+};
+pub use kvm::{Combo, KeyMap, KeyboardOptions, WarpEffect};
 use mobile::{no_picture, stream_mirror, stream_pointer, MirrorView, FRAMES_IN_FLIGHT};
 pub use shortcuts::{ShortcutCheck, ShortcutSlot};
 pub use stats::{SavedSeconds, StatsSnapshot};
@@ -131,6 +133,8 @@ pub struct PeerDevice {
     /// keeps the automatic swap.
     #[serde(default)]
     pub key_map: Option<KeyMap>,
+    #[serde(default)]
+    pub keyboard: KeyboardOptions,
 }
 
 /// Limits of a pointer speed chosen by hand, in percent.
@@ -410,6 +414,7 @@ pub struct CoreEngine {
     tab_window: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
     runtime: OnceLock<Handle>,
     last_clipboard: RwLock<Option<String>>,
+    combo_recorder: std::sync::Mutex<Option<std::sync::mpsc::Sender<Option<Combo>>>>,
     /// Lock order: `state` before `peer_keys`.
     peer_keys: RwLock<HashMap<String, String>>,
     /// Address and name of online Tailscale peers, refreshed by a single poller.
@@ -543,6 +548,7 @@ impl CoreEngine {
             state: RwLock::new(snap),
             kvm_tx: RwLock::new(None),
             last_clipboard: RwLock::new(None),
+            combo_recorder: Default::default(),
             controller_link: Mutex::new(None),
             kvm: Mutex::new(Kvm::default()),
             stats: Mutex::new(Stats::load(
@@ -1168,6 +1174,55 @@ impl CoreEngine {
         self.snapshot()
     }
 
+    pub fn set_keyboard_options(&self, peer_id: &str, options: KeyboardOptions) -> HubSnapshot {
+        {
+            let mut s = self.state.write().unwrap();
+            if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {
+                peer.keyboard = options;
+                self.persist(&s);
+            }
+        }
+        self.snapshot()
+    }
+
+    /// Waits for the next shortcut pressed. The input hook reads it, ahead of
+    /// any app that has registered it. `None` after Esc or ten seconds.
+    pub fn record_combo(&self) -> Option<Combo> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.combo_recorder.lock().unwrap() = Some(tx);
+        let combo = rx.recv_timeout(Duration::from_secs(10)).ok().flatten();
+        *self.combo_recorder.lock().unwrap() = None;
+        combo
+    }
+
+    /// Takes a key press for `record_combo`, if it is waiting for one.
+    fn recorded(&self, event: &KvmHookEvent) -> bool {
+        let KvmHookEvent::Key {
+            hid_usage,
+            modifiers,
+            down: true,
+        } = *event
+        else {
+            return false;
+        };
+        let mut recorder = self.combo_recorder.lock().unwrap();
+        if recorder.is_none() || hid_usage >= 0xE0 {
+            return false;
+        }
+        // Shift alone only types capitals; a function key needs nothing.
+        let cancel = hid_usage == 0x29;
+        if !cancel && modifiers & !2 == 0 && !(0x3A..=0x45).contains(&hid_usage) {
+            return false;
+        }
+        if let Some(tx) = recorder.take() {
+            let _ = tx.send((!cancel).then_some(Combo {
+                hid_usage,
+                modifiers,
+            }));
+        }
+        true
+    }
+
     pub fn update_settings(&self) -> UpdateSettings {
         self.state.read().unwrap().updates
     }
@@ -1325,6 +1380,7 @@ impl CoreEngine {
             scroll_local_direction: false,
             scroll_speed: None,
             key_map: None,
+            keyboard: KeyboardOptions::default(),
         });
     }
 
@@ -1461,6 +1517,7 @@ impl CoreEngine {
                 scroll_local_direction: false,
                 scroll_speed: None,
                 key_map: None,
+                keyboard: KeyboardOptions::default(),
             });
             id
         };
@@ -1612,6 +1669,8 @@ impl CoreEngine {
                     edge: p.edge,
                     name: p.name.clone(),
                     keys: wire_keys(p.key_map.as_ref(), &s.host_os, &p.os),
+                    options: p.keyboard.clone(),
+                    windows_keys: windows_keys(&s.host_os, &p.os),
                 })
                 .collect();
             (
@@ -1821,6 +1880,37 @@ impl CoreEngine {
                 }
                 Action::Text(text) => {
                     let _ = self.driver.inject_text(&text);
+                }
+                Action::Replay(combo) => {
+                    // The left-hand Ctrl, Shift, Alt and Cmd/Win, by bit.
+                    let held: Vec<(u16, u8)> = (0..4)
+                        .map(|i| (0xE0 + i, 1u8 << i))
+                        .filter(|(_, bit)| combo.modifiers & bit != 0)
+                        .collect();
+                    let mut flags = 0;
+                    for &(hid, bit) in &held {
+                        flags |= bit;
+                        let _ = self.driver.inject_key(hid, flags, true);
+                    }
+                    let _ = self.driver.inject_key(combo.hid_usage, flags, true);
+                    let _ = self.driver.inject_key(combo.hid_usage, flags, false);
+                    for &(hid, bit) in held.iter().rev() {
+                        flags &= !bit;
+                        let _ = self.driver.inject_key(hid, flags, false);
+                    }
+                }
+                Action::SendClipboard(peer_id) => {
+                    // Ahead of the poll, so that the paste that follows has it.
+                    if !self.state.read().unwrap().clipboard_sync {
+                        continue;
+                    }
+                    if let Some(text) = self.driver.get_clipboard_text() {
+                        *self.last_clipboard.write().unwrap() = Some(text.clone());
+                        if let Some(tx) = self.kvm_tx.read().unwrap().as_ref() {
+                            let msg = WireMessage::ClipboardText { fetch: false, text };
+                            let _ = tx.send((peer_id, msg));
+                        }
+                    }
                 }
             }
         }
@@ -2671,9 +2761,21 @@ pub async fn serve_kvm_peer_network(engine: Arc<CoreEngine>, kvm_port: u16, disc
 
     let hook_engine = Arc::clone(&engine);
     let hook: KvmHookCallback = Arc::new(move |event| {
-        hook_engine.with_kvm(|kvm, ctx| kvm.on_hook(event, ctx, Instant::now()))
+        hook_engine.recorded(&event)
+            || hook_engine.with_kvm(|kvm, ctx| kvm.on_hook(event, ctx, Instant::now()))
     });
-    let mut hook_ready = engine.driver.start_kvm_hook(Arc::clone(&hook)).is_ok();
+    let app_engine = Arc::clone(&engine);
+    let app_hook: AppInputCallback =
+        Arc::new(move |input| app_engine.with_kvm(|kvm, _| kvm.on_app_input(input)));
+    let start_hooks = move |engine: &CoreEngine| {
+        let input = engine.driver.start_kvm_hook(Arc::clone(&hook)).is_ok();
+        input
+            && engine
+                .driver
+                .start_app_input_hook(Arc::clone(&app_hook))
+                .is_ok()
+    };
+    let mut hooks_ready = start_hooks(&engine);
 
     let stats_engine = Arc::clone(&engine);
     tokio::spawn(async move {
@@ -2763,11 +2865,8 @@ pub async fn serve_kvm_peer_network(engine: Arc<CoreEngine>, kvm_port: u16, disc
             *health_engine.screens.write().unwrap() = health_engine.driver.screens();
             refresh_lan_addresses(&health_engine).await;
             // macOS refuses the hook until Accessibility has been granted.
-            if !hook_ready {
-                hook_ready = health_engine
-                    .driver
-                    .start_kvm_hook(Arc::clone(&hook))
-                    .is_ok();
+            if !hooks_ready {
+                hooks_ready = start_hooks(&health_engine);
             }
             health_engine.check_links(&mut miss_counts).await;
 

@@ -100,7 +100,7 @@ inputinsync/
 
 The controlled computer applies its per-peer pointer and scroll preferences to incoming movement before the driver injects it (`set_pointer_speed` and `set_scroll_settings` IPC commands).
 
-The controlling computer applies its per-peer modifier map to outgoing keys (`set_key_map` IPC command).
+The controlling computer applies its per-peer modifier map to outgoing keys (`set_key_map` IPC command) and its keyboard options (`set_keyboard_options`, `record_combo`), including forwarding what Mac apps type.
 
 ### 4.2 Sending a tab to a chosen device
 

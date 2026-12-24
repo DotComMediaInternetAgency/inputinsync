@@ -60,6 +60,7 @@ Relative KVM mouse input is applied as points, one per unit of movement, on Reti
 - **Injection (`CGEventPost`)**:
   - Injects relative/absolute mouse moves, clicks, pixel scroll (`CGEventCreateScrollWheelEvent`), and expanded USB HID → macOS Virtual KeyCode (`CGKeyCode`) covering `A–Z`, `0–9`, ANSI punctuation, CapsLock, `F1–F12`, and navigation keys (`Home`, `End`, `PageUp`, `PageDown`, `Delete`, Arrows).
   - **Modifier Translation**: Ctrl and Cmd/Win are swapped automatically when the two devices run different systems (in the Rust core). **Settings → Keyboard** on the controlling computer can change this per peer.
+  - **App input**: a session-level event tap (`start_app_input_hook`) reads what other apps type, for **Send text typed by Mac apps**. It needs Accessibility.
 
 ---
 

@@ -21,12 +21,13 @@ use core_graphics::window::{
     create_description_from_array, create_window_list, kCGNullWindowID,
     kCGWindowListOptionOnScreenOnly,
 };
+use foreign_types_shared::ForeignType;
 use inputinsync_protocol::{ActiveAppInfo, AppHandoffRequest, HandoffStatus, ScreenRegion};
 
 use crate::{
-    login_mac, HandoffOutcome, KvmHookCallback, KvmHookEvent, LoginItemStatus,
-    PermissionGuideContext, PermissionsStatus, PlatformDriver, PlatformError, Rect, ScreenShot,
-    TailnetPeer,
+    login_mac, AppInput, AppInputCallback, HandoffOutcome, KvmHookCallback, KvmHookEvent,
+    LoginItemStatus, PermissionGuideContext, PermissionsStatus, PlatformDriver, PlatformError,
+    Rect, ScreenShot, TailnetPeer,
 };
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -1125,6 +1126,83 @@ impl PlatformDriver for MacOsDriver {
         Ok(())
     }
 
+    fn start_app_input_hook(&self, callback: AppInputCallback) -> Result<(), PlatformError> {
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err(PlatformError::PermissionDenied(
+                "Accessibility permission required to read app input".into(),
+            ));
+        }
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        std::thread::spawn(move || {
+            // Apps post their events here, past the hardware tap.
+            let tap = CGEventTap::new(
+                CGEventTapLocation::Session,
+                CGEventTapPlacement::HeadInsertEventTap,
+                CGEventTapOptions::Default,
+                vec![CGEventType::KeyDown, CGEventType::KeyUp],
+                move |_proxy, etype, ev| {
+                    let field = |f| ev.get_integer_value_field(f);
+                    let source = field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID);
+                    // Only while the pointer is away. Hardware has no source
+                    // process; our own events are marked.
+                    if !CURSOR_LOCKED.load(Ordering::SeqCst)
+                        || source == 0
+                        || field(EventField::EVENT_SOURCE_USER_DATA) == EVENT_MARK
+                    {
+                        return CallbackResult::Keep;
+                    }
+                    let keycode = field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+                    let down = matches!(etype, CGEventType::KeyDown);
+                    let modifiers = Self::flags_to_modifiers(ev.get_flags());
+                    let hid_usage = Self::macos_keycode_to_hid(keycode);
+                    // With Ctrl or Cmd it is a shortcut, not text.
+                    let text = (modifiers & (1 | 8) == 0)
+                        .then(|| typed_text(ev, keycode, modifiers))
+                        .flatten();
+                    let input = match (text, hid_usage) {
+                        (Some(text), _) if down => AppInput::Text(text),
+                        (Some(_), hid) => AppInput::Key {
+                            hid_usage: hid.unwrap_or(0),
+                            modifiers,
+                            down,
+                        },
+                        (None, Some(hid_usage)) => AppInput::Key {
+                            hid_usage,
+                            modifiers,
+                            down,
+                        },
+                        (None, None) => return CallbackResult::Keep,
+                    };
+                    if callback(input) {
+                        CallbackResult::Drop
+                    } else {
+                        CallbackResult::Keep
+                    }
+                },
+            );
+            let Ok((tap, source)) = tap.and_then(|tap| {
+                let source = tap.mach_port().create_runloop_source(0)?;
+                Ok((tap, source))
+            }) else {
+                STARTED.store(false, Ordering::SeqCst);
+                return;
+            };
+            CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
+            loop {
+                tap.enable();
+                CFRunLoop::run_in_mode(
+                    unsafe { kCFRunLoopDefaultMode },
+                    Duration::from_secs(1),
+                    false,
+                );
+            }
+        });
+        Ok(())
+    }
+
     fn screens(&self) -> Vec<Rect> {
         Self::displays()
     }
@@ -1457,6 +1535,129 @@ impl PlatformDriver for MacOsDriver {
         crate::WARP_VOLUME.store(volume.min(100), std::sync::atomic::Ordering::SeqCst);
         crate::trigger_warp_sound_async(play_warp_wind);
     }
+}
+
+/// The characters a key event types. An event keeps either a string set by its
+/// app, or only the plain character of its key, whatever its modifiers; in the
+/// second case the keyboard layout says what it types.
+fn typed_text(ev: &CGEvent, keycode: u16, modifiers: u8) -> Option<String> {
+    let mut units = [0u16; 256];
+    let mut length = 0;
+    unsafe {
+        CGEventKeyboardGetUnicodeString(
+            ev.as_ptr().cast(),
+            units.len(),
+            &mut length,
+            units.as_mut_ptr(),
+        )
+    };
+    let carried = String::from_utf16_lossy(&units[..length.min(units.len())]);
+    let text = match layout_text(keycode, 0) {
+        Some(plain) if plain == carried => layout_text(keycode, modifiers)?,
+        _ => carried,
+    };
+    // Return, Tab, Delete and the arrows are keys, not text.
+    let printable = |c: char| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(&c);
+    (!text.is_empty() && text.chars().all(printable)).then_some(text)
+}
+
+struct Translation {
+    keycode: u16,
+    modifiers: u8,
+    text: Option<String>,
+}
+
+/// What the current keyboard layout types. The input source services may only
+/// be used on the main thread, so this waits for it: never call it from there.
+fn layout_text(keycode: u16, modifiers: u8) -> Option<String> {
+    let mut request = Translation {
+        keycode,
+        modifiers,
+        text: None,
+    };
+    unsafe {
+        dispatch_sync_f(
+            std::ptr::addr_of!(_dispatch_main_q).cast(),
+            std::ptr::addr_of_mut!(request).cast(),
+            translate_on_main,
+        )
+    };
+    request.text
+}
+
+unsafe extern "C" fn translate_on_main(context: *mut c_void) {
+    let request = &mut *context.cast::<Translation>();
+    let source = TISCopyCurrentKeyboardLayoutInputSource();
+    if source.is_null() {
+        return;
+    }
+    let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    if !data.is_null() {
+        // Carbon's Shift and Option bits.
+        let mut state = 0;
+        if request.modifiers & 2 != 0 {
+            state |= 0x02;
+        }
+        if request.modifiers & 4 != 0 {
+            state |= 0x08;
+        }
+        let mut dead = 0;
+        let mut units = [0u16; 4];
+        let mut length = 0;
+        let status = UCKeyTranslate(
+            CFDataGetBytePtr(data).cast(),
+            request.keycode,
+            0, // key down
+            state,
+            u32::from(LMGetKbdType()),
+            1, // no dead keys
+            &mut dead,
+            units.len(),
+            &mut length,
+            units.as_mut_ptr(),
+        );
+        if status == 0 {
+            request.text = Some(String::from_utf16_lossy(&units[..length.min(units.len())]));
+        }
+    }
+    CFRelease(source);
+}
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> *const c_void;
+    fn TISGetInputSourceProperty(source: *const c_void, key: *const c_void) -> *const c_void;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        layout: *const c_void,
+        keycode: u16,
+        action: u16,
+        modifiers: u32,
+        keyboard: u32,
+        options: u32,
+        dead_keys: *mut u32,
+        max: usize,
+        length: *mut usize,
+        units: *mut u16,
+    ) -> i32;
+}
+
+extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_sync_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: unsafe extern "C" fn(*mut c_void),
+    );
+    fn CGEventKeyboardGetUnicodeString(
+        event: *const c_void,
+        max: usize,
+        length: *mut usize,
+        units: *mut u16,
+    );
+    fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+    fn CFRelease(value: *const c_void);
 }
 
 #[cfg(test)]

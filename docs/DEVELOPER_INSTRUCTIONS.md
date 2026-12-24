@@ -107,6 +107,16 @@ These preferences describe how one paired computer's input behaves on this one. 
 - InputInSync shortcuts match the physical keys, not the mapped ones.
 - A key that arrives flagged with a modifier that was never pressed (macro tools do this) gets that modifier pressed before it and released after it.
 
+### Command tap and app input
+
+`keyboard` on `PeerDevice` holds these, applied by the controlling Mac (`set_keyboard_options`).
+
+- A Command tap is Command pressed with no other modifier and released within 500 ms, with no key, click or scroll in between.
+- A shortcut kept on this Mac releases the modifiers held on the peer (tapping Ctrl first on Windows, so no menu opens) and is replayed locally with `inject_key`, because the peer's copies of the modifiers never reached macOS. `record_combo` reads it in the input hook, ahead of the app that registered it.
+- App input is read by a second, session-level event tap that ignores hardware events (source process `0`) and InputInSync's own. Text goes as `TEXT_INPUT`; shortcuts go as keys with the automatic Ctrl/Cmd swap, not the key map, so that a paste stays a paste. Cmd + V sends the clipboard first when Clipboard Sync is on.
+- A tapped event keeps only the plain character of its key, so `typed_text` asks the keyboard layout what the modifiers type. That call runs on the main thread.
+- Never log typed text.
+
 ## 3. Treat persistence, protocol, and errors as contracts
 
 - Keep wire formats little-endian and update `docs/PROTOCOL.md` in the same change as any opcode or framing change. Add round-trip coverage for new protocol types.

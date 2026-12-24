@@ -150,6 +150,22 @@ pub enum KvmHookEvent {
 /// or triggering a switch binding).
 pub type KvmHookCallback = Arc<dyn Fn(KvmHookEvent) -> bool + Send + Sync>;
 
+/// Keyboard input that another app on this device generated.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AppInput {
+    /// Characters typed.
+    Text(String),
+    /// A shortcut, or a key that types nothing.
+    Key {
+        hid_usage: u16,
+        modifiers: u8,
+        down: bool,
+    },
+}
+
+/// Returns `true` when the input should be swallowed locally.
+pub type AppInputCallback = Arc<dyn Fn(AppInput) -> bool + Send + Sync>;
+
 /// A JPEG picture of part of the main screen.
 pub struct ScreenShot {
     /// Equal for two shots that look the same.
@@ -342,6 +358,11 @@ pub trait PlatformDriver: Send + Sync {
     fn stay_responsive(&self) {}
     fn get_clipboard_text(&self) -> Option<String>;
     fn set_clipboard_text(&self, text: &str) -> Result<(), PlatformError>;
+    /// Reports what other apps type. Only macOS does so.
+    fn start_app_input_hook(&self, _callback: AppInputCallback) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     fn start_kvm_hook(&self, callback: KvmHookCallback) -> Result<(), PlatformError>;
     /// Every active monitor.
     fn screens(&self) -> Vec<Rect>;

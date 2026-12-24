@@ -68,6 +68,16 @@ Choosing one computer for direction and the other for speed gives a hybrid. Your
 | Match key position | Command sends the Windows key, Control sends Ctrl |
 | Custom | Choose Ctrl, Alt or Windows/Command for each modifier, left and right separately |
 
+Two more options per computer, on a Mac:
+
+| Option | What it does |
+| :--- | :--- |
+| Tap Command alone to open Start | For a Windows computer. A quick tap sends the Windows key; Command with another key is unchanged |
+| Send text typed by Mac apps | While you control the other computer, what a macro or dictation tool types or pastes goes there. Pasting needs Clipboard Sync |
+| Shortcuts kept on this Mac | **Record** a macro tool's shortcut so it runs on the Mac instead of being sent |
+
+For a macro tool, record its shortcut and turn on **Send text typed by Mac apps**. In MacBoss, also allow sending when the focused field cannot be verified, because the Mac has no text field to check.
+
 For example, leave left Command as Ctrl for copy and paste and set right Command to the Windows key for a macro.
 
 Clipboard Sync can be switched off to stop both outgoing clipboard polling and incoming clipboard updates.

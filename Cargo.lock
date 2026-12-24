@@ -1841,6 +1841,7 @@ dependencies = [
  "core-foundation",
  "core-graphics",
  "dispatch2",
+ "foreign-types-shared",
  "if-addrs",
  "inputinsync-protocol",
  "jpeg-encoder",

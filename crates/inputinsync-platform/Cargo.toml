@@ -16,6 +16,7 @@ thiserror.workspace = true
 block2 = "0.6"
 core-foundation = "0.10"
 core-graphics = { version = "0.25", features = ["highsierra"] }
+foreign-types-shared = "0.3"
 dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-core-foundation = "0.3"

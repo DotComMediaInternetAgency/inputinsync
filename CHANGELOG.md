@@ -11,6 +11,10 @@ and go up by `0.0.1` only when a release is approved.
   pointer speed (Automatic or 25–400%), scroll direction (the other computer's or this one's) and
   scroll speed (as sent or 25–400%). Pointer speed can be switched off altogether. System mouse
   settings are never changed.
+- **Tap Command alone to open Start** on a Windows computer, while Command with another key
+  stays Ctrl.
+- **Macro tools on the Mac now reach the other computer:** record shortcuts to keep on this Mac,
+  and send what Mac apps type or paste. Pasting needs Clipboard Sync.
 - **Settings → Keyboard**, set per paired computer for when this one controls it: what Control,
   Option and Command (or Ctrl, Alt and Windows) send, on each side. Keep shortcuts matching (the
   default), match key position so Command is the Windows key, or choose each key.
