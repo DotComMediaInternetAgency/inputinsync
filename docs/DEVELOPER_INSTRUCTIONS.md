@@ -101,21 +101,31 @@ These preferences describe how one paired computer's input behaves on this one. 
 
 ### Keyboard mapping
 
-- `key_map` on `PeerDevice` maps a physical modifier (HID `0xE0`, `0xE2`–`0xE4`, `0xE6`, `0xE7`) to the one that peer receives. `None` keeps the automatic Ctrl and Cmd/Win swap.
-- Unlike pointer preferences, it is applied by the **controlling** computer (`set_key_map`, `kvm.rs`): it sends the value the peer's swap turns into the wanted key. So the protocol is unchanged, older peers work and the mobile controller is unaffected.
-- The map is fixed when control crosses over, so presses and releases always match.
-- InputInSync shortcuts match the physical keys, not the mapped ones.
-- A key that arrives flagged with a modifier that was never pressed (macro tools do this) gets that modifier pressed before it and released after it.
+Everything under **Settings → Keys** is stored per peer on the **controlling** computer and applied in `kvm.rs`. The protocol does not change, so older peers work and the mobile controller is unaffected.
 
-### Command tap and app input
+| Field on `PeerDevice` | Holds | Command |
+| :--- | :--- | :--- |
+| `key_map` | Held modifiers: physical HID (`0xE0`, `0xE2`–`0xE4`, `0xE6`, `0xE7`) to the one the peer receives. `None` is the automatic Ctrl and Cmd/Win swap | `set_key_map` |
+| `keyboard.taps` | Physical modifier to the key tapped on a Windows peer | `set_keyboard_options` |
+| `keyboard.shortcuts` | `{ from, to }`, written by the Mac style preset; `to` is in the peer's own keys | `set_keyboard_options` |
+| `keyboard.shortcuts_here` | **Which computer runs your shortcuts?** set to **You type here** | `set_keyboard_options` |
 
-`keyboard` on `PeerDevice` holds these, applied by the controlling Mac (`set_keyboard_options`).
+Rules:
 
-- A Command tap is Command pressed with no other modifier and released within 500 ms, with no key, click or scroll in between.
-- A shortcut kept on this Mac releases the modifiers held on the peer (tapping Ctrl first on Windows, so no menu opens) and is replayed locally with `inject_key`, because the peer's copies of the modifiers never reached macOS. `record_combo` reads it in the input hook, ahead of the app that registered it.
-- App input is read by a second, session-level event tap that ignores hardware events (source process `0`) and InputInSync's own. Text goes as `TEXT_INPUT`; shortcuts go as keys with the automatic Ctrl/Cmd swap, not the key map, so that a paste stays a paste. Cmd + V sends the clipboard first when Clipboard Sync is on.
-- A tapped event keeps only the plain character of its key, so `typed_text` asks the keyboard layout what the modifiers type. That call runs on the main thread.
-- Never log typed text.
+- **Order:** emergency return, then translated `shortcuts`, then InputInSync's own tab, text and switch shortcuts, then `shortcuts_here`, then the modifier map.
+- **Where shortcuts work** is this one switch per peer. Name both computers and their roles in the UI; "this computer" alone was unclear. Do not add per-shortcut lists: users keep their shortcuts in other apps, and macOS cannot report which ones those apps registered.
+- **`shortcuts_here`:** a key pressed with Ctrl, Alt or Cmd/Win (not Shift alone) releases the peer's modifiers and is replayed on this computer with `inject_key`, because the OS never saw the swallowed modifiers. Translated shortcuts are off. A held key does not repeat.
+- **Matching** uses the physical keys and exactly those modifiers, on either side.
+- **Wire keys:** the peer swaps Ctrl and Cmd/Win on arrival, so send the value that swaps back into the wanted key (`wire_keys`, `sent_as`).
+- **Map stability:** maps are copied when control crosses over, so presses and releases always match. Two keys mapped to one stay down until both are up.
+- **Translated shortcuts** put an overlay of modifiers on the peer (`hold_there`), pressing before releasing so that Windows opens no menu. The overlay lasts until a modifier of `from` other than Shift is released, or another key is pressed; arrows and Esc stay inside it for the window switcher. A `from` with no modifiers ends with its key.
+- **Taps** need the modifier pressed with nothing else held and released within 500 ms, with no key, click or scroll in between. Nothing is added when holding the key already sends the tapped key.
+- **Flagged modifiers:** a key flagged with a modifier that was never pressed gets it pressed around the key.
+- **App input** is forwarded only while `shortcuts_here` is on (macOS only). A session-level event tap reads it, ignoring hardware events (source process `0`) and InputInSync's own. Text goes as `TEXT_INPUT`; shortcuts go with the automatic swap, not the maps, so a paste stays a paste. Cmd + V sends the clipboard first when Clipboard Sync is on. `typed_text` asks the keyboard layout on the main thread. Never log typed text.
+- **Presets** live in `KeyboardSettings.tsx` and only write the fields above. They leave `shortcuts_here` alone. The default for a new pairing changes nothing.
+- **Saved settings:** `StoredOptions` drops the per-shortcut "keep here" rows that earlier builds wrote. Keep new fields defaulted and convert there when a shape changes.
+
+When adding a mapping feature, change `kvm.rs` with a test, then the Tauri command, `KeyboardSettings.tsx`, the changelog and these documents. A new key in the lists must exist in both drivers' HID keymaps.
 
 ## 3. Treat persistence, protocol, and errors as contracts
 

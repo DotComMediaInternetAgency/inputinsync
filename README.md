@@ -20,7 +20,7 @@ Install it on each computer, open both, press **Connect** and **Approve** on the
 
 ## Updates
 
-InputInSync checks GitHub for new versions, downloads them and asks before restarting. Both behaviours are on by default and can be turned off in **Settings → Updates**. Downloads are accepted only with a valid update signature. What changed is listed in [CHANGELOG.md](CHANGELOG.md).
+InputInSync checks GitHub for new versions, downloads them and asks before restarting. Both behaviours are on by default and can be turned off in **Settings → System → Updates**. Downloads are accepted only with a valid update signature. What changed is listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Security
 
@@ -47,7 +47,7 @@ Devices pair with your approval and authenticate every connection, but **traffic
 
 ### Pointer and scrolling
 
-**Settings → Pointer and Scrolling** sets how another computer's mouse behaves here. Set it on the computer being controlled, once per paired computer:
+**Settings → Input → Pointer and Scrolling** sets how another computer's mouse behaves here. Set it on the computer being controlled, once per paired computer:
 
 | Setting | Choices |
 | :--- | :--- |
@@ -58,27 +58,24 @@ Devices pair with your approval and authenticate every connection, but **traffic
 
 Choosing one computer for direction and the other for speed gives a hybrid. Your system mouse and trackpad settings are not changed.
 
-### Keyboard
+### Keys
 
-**Settings → Keyboard** chooses which modifier keys another computer receives. Set it on the computer you type on, once per paired computer. It applies from the next switch.
+**Settings → Keys** maps this computer's keys to another computer's. Set it on the computer you type on, once per paired computer. A change applies from the next switch.
 
-| Choice | Between macOS and Windows |
+| Preset | What it does between a Mac and Windows |
 | :--- | :--- |
-| Match shortcuts (default) | Command sends Ctrl, Control sends the Windows key |
-| Match key position | Command sends the Windows key, Control sends Ctrl |
-| Custom | Choose Ctrl, Alt or Windows/Command for each modifier, left and right separately |
+| Match shortcuts (default) | Command is Ctrl and Control is the Windows key, so copy and paste stay where they are |
+| Mac style | The same, plus: tapping Command opens Start, ⌘Tab is Alt+Tab, ⌘Q is Alt+F4 and ⌘Space is Windows search (Win+S) |
+| Same key positions | Command is the Windows key and Control is Ctrl |
 
-Two more options per computer, on a Mac:
+Every row can then be changed:
 
-| Option | What it does |
-| :--- | :--- |
-| Tap Command alone to open Start | For a Windows computer. A quick tap sends the Windows key; Command with another key is unchanged |
-| Send text typed by Mac apps | While you control the other computer, what a macro or dictation tool types or pastes goes there. Pasting needs Clipboard Sync |
-| Shortcuts kept on this Mac | **Record** a macro tool's shortcut so it runs on the Mac instead of being sent |
+- **Modifier keys:** what each modifier sends when held and, on a Mac controlling Windows, when tapped on its own. Left and right can be set separately.
+- **Which computer runs your shortcuts?** Choose, once per controlled computer, between the one you type on and the one being controlled. Both are shown by name. There is nothing to add.
+  - **Being controlled** (default): every shortcut is sent there.
+  - **You type here:** every shortcut with Control, Option or Command (Ctrl, Alt or Windows) runs where you type, copy and paste included, so your own shortcut apps and screenshots keep working. Typing still goes across, and on a Mac so does what your apps type or paste. Pasting needs Clipboard Sync.
 
-For a macro tool, record its shortcut and turn on **Send text typed by Mac apps**. In MacBoss, also allow sending when the focused field cannot be verified, because the Mac has no text field to check.
-
-For example, leave left Command as Ctrl for copy and paste and set right Command to the Windows key for a macro.
+Windows does not let other programs press Ctrl+Alt+Del or Win+L.
 
 Clipboard Sync can be switched off to stop both outgoing clipboard polling and incoming clipboard updates.
 

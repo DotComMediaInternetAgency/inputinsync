@@ -7,21 +7,21 @@ and go up by `0.0.1` only when a release is approved.
 
 ### Added
 
-- **Settings → Pointer and Scrolling**, set per paired computer for when it controls this one:
+- **Settings → Input → Pointer and Scrolling**, set per paired computer for when it controls this one:
   pointer speed (Automatic or 25–400%), scroll direction (the other computer's or this one's) and
   scroll speed (as sent or 25–400%). Pointer speed can be switched off altogether. System mouse
   settings are never changed.
-- **Tap Command alone to open Start** on a Windows computer, while Command with another key
-  stays Ctrl.
-- **Macro tools on the Mac now reach the other computer:** record shortcuts to keep on this Mac,
-  and send what Mac apps type or paste. Pasting needs Clipboard Sync.
-- **Settings → Keyboard**, set per paired computer for when this one controls it: what Control,
-  Option and Command (or Ctrl, Alt and Windows) send, on each side. Keep shortcuts matching (the
-  default), match key position so Command is the Windows key, or choose each key.
+- **Settings → Keys**, set per paired computer for when this one controls it: what each modifier
+  sends when held or tapped, Mac-style translations (⌘Tab to Alt+Tab), and presets
+  for matching shortcuts, Mac style or the same key positions.
+- **Which computer runs your shortcuts?** Choose, per computer, whether shortcuts run on the computer you type on
+  or the one you control.
+- **Mac app text reaches the other computer:** with shortcuts on this computer, what
+  Mac apps type or paste is sent across. Pasting needs Clipboard Sync.
 
 ### Fixed
 
-- A macro tool’s shortcut now reaches the other computer with its modifiers, even when the tool
+- A shortcut sent by another app now reaches the other computer with its modifiers, even when the app
   only flags them on the key and never presses them.
 - Launch at login stays off once you turn it off in System Settings. Starting the app or changing another setting no longer turns it back on.
 - On macOS, the system no longer slows InputInSync down in the background (App Nap). The Mac and its display still sleep as usual.
@@ -29,6 +29,7 @@ and go up by `0.0.1` only when a release is approved.
 
 ### Changed
 
+- Settings is grouped into **General**, **Input**, **Keys**, **Shortcuts** and **System** tabs.
 - A tidier Menu Bar and System Tray menu: device status and **Add device…** at the top, with **Quick Settings**, **Mobile Remote** and **Help** submenus. Bringing the pointer back, missing permissions and updates appear only when they apply. The switch shortcut is now only in the main window and Settings.
 - On macOS 13 and later, InputInSync is listed under **Open at Login** in System Settings. An existing setting is moved over once. Settings shows the real status and any problem.
 - On macOS, InputInSync starts quietly in the Menu Bar at login, and opens its window only if a permission is missing.

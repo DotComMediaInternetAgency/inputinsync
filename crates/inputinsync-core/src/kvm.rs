@@ -70,7 +70,7 @@ pub(crate) enum Action {
     Wheel(i16, i16),
     Text(String),
     MoveTo(u16, u16),
-    /// Press a shortcut on this device, for its own apps.
+    /// Press a shortcut on this device, for it and its apps.
     Replay(Combo),
     /// Send the clipboard now, ahead of a paste.
     SendClipboard(String),
@@ -169,10 +169,13 @@ pub(crate) struct Kvm {
     remote: Option<Remote>,
     sent_keys: HashSet<u16>,
     /// Modifiers pressed on a key's behalf, because it arrived flagged with
-    /// them although they were never pressed, as macro tools do.
+    /// them although they were never pressed, as apps that send keys can.
     added: HashMap<u16, Vec<u16>>,
-    /// Cmd pressed on its own, which opens Start if released soon.
-    command_tap: Option<(u16, Instant)>,
+    /// A modifier pressed on its own that has a tap action.
+    lone: Option<(u16, Instant)>,
+    overlay: Option<Overlay>,
+    /// Keys sent as another key: pressed here to pressed there.
+    translated: HashMap<u16, u16>,
     sent_buttons: HashSet<u8>,
     /// Buttons and keys that triggered a switch: their release is swallowed too.
     eat_buttons: HashSet<u8>,
@@ -228,17 +231,88 @@ pub struct Combo {
     pub modifiers: u8,
 }
 
-/// How this device's keyboard behaves while it controls one peer.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct KeyboardOptions {
-    /// Cmd pressed and released on its own opens the Windows Start menu.
-    pub command_tap_opens_start: bool,
-    /// What apps on this device type or paste goes to the peer.
-    pub send_app_input: bool,
-    /// Shortcuts that stay on this device, such as a macro tool's.
-    pub local_shortcuts: Vec<Combo>,
+/// A shortcut pressed here that the peer gets as other keys.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Shortcut {
+    pub from: Combo,
+    /// In the peer's own keys.
+    pub to: Combo,
 }
+
+/// How this device's keyboard behaves while it controls one peer. Held
+/// modifiers are mapped separately, by `KeyMap`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "StoredOptions")]
+pub struct KeyboardOptions {
+    /// Shortcuts run on this device, not on the peer, and what its apps then
+    /// type or paste goes to the peer.
+    pub shortcuts_here: bool,
+    /// Modifiers that, pressed and released on their own, tap a key on a
+    /// Windows peer: physical modifier to the peer's key, as HID usages.
+    pub taps: BTreeMap<u16, u16>,
+    /// Used while shortcuts run on the peer.
+    pub shortcuts: Vec<Shortcut>,
+}
+
+/// `KeyboardOptions` as saved. Earlier builds also listed shortcuts to keep on
+/// this device, which are dropped.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct StoredOptions {
+    shortcuts_here: bool,
+    taps: BTreeMap<u16, u16>,
+    shortcuts: Vec<StoredShortcut>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredShortcut {
+    from: Combo,
+    to: Option<Combo>,
+    on_mac: Option<bool>,
+}
+
+impl From<StoredOptions> for KeyboardOptions {
+    fn from(stored: StoredOptions) -> Self {
+        let translated = stored.shortcuts.into_iter().filter_map(|s| {
+            let to = s.to.filter(|_| s.on_mac.is_none())?;
+            Some(Shortcut { from: s.from, to })
+        });
+        KeyboardOptions {
+            shortcuts_here: stored.shortcuts_here,
+            taps: stored.taps,
+            shortcuts: translated.collect(),
+        }
+    }
+}
+
+impl KeyboardOptions {
+    /// Drops entries that cannot work, and all but the first for a shortcut.
+    pub(crate) fn clean(mut self) -> Self {
+        self.taps
+            .retain(|from, to| MAPPABLE.contains(from) && MAPPABLE.contains(to));
+        let usable = |c: Combo| c.hid_usage != 0 && c.hid_usage < 0xE0;
+        let mut seen = Vec::new();
+        self.shortcuts.retain(|s| {
+            let keep = usable(s.from) && usable(s.to) && !seen.contains(&s.from);
+            seen.push(s.from);
+            keep
+        });
+        self
+    }
+}
+
+/// A shortcut being held on the peer in place of the one pressed here.
+#[derive(Debug)]
+struct Overlay {
+    /// The modifiers held on the peer, as sent.
+    modifiers: Vec<u16>,
+    /// Releasing one of these here ends it. Zero ends it with its key.
+    anchor: u8,
+}
+
+/// Arrows and Esc move around a window switcher without ending an overlay.
+const SWITCHER_KEYS: [u16; 5] = [0x29, 0x4F, 0x50, 0x51, 0x52];
 
 /// For a Windows peer of a Mac: the keys to send so that Ctrl and the Windows
 /// key are pressed there.
@@ -247,8 +321,8 @@ pub(crate) fn windows_keys(from_os: &str, to_os: &str) -> Option<(u16, u16)> {
     (from_os == "macos" && to_os == "windows").then(|| (sent_as(0xE0), sent_as(0xE3)))
 }
 
-/// The longest press of Cmd that still counts as a tap.
-const COMMAND_TAP: Duration = Duration::from_millis(500);
+/// The longest press of a modifier that still counts as a tap.
+const TAP_TIME: Duration = Duration::from_millis(500);
 const V_HID: u16 = 0x19;
 
 /// The modifiers that can be mapped: Ctrl, Alt and Cmd/Win on both sides.
@@ -576,9 +650,11 @@ impl Kvm {
             options: peer.options.clone(),
             windows_keys: peer.windows_keys,
         });
-        self.command_tap = None;
+        self.lone = None;
         self.sent_keys.clear();
         self.added.clear();
+        self.overlay = None;
+        self.translated.clear();
         self.sent_buttons.clear();
         out.push(Action::ToTarget(peer.id.clone(), message(self.seq)));
         out.push(Action::Lock(true));
@@ -593,6 +669,8 @@ impl Kvm {
         };
         self.sent_keys.clear();
         self.added.clear();
+        self.overlay = None;
+        self.translated.clear();
         self.sent_buttons.clear();
         if tell {
             out.push(Action::ToTarget(remote.peer_id, WireMessage::ReleaseAll));
@@ -677,7 +755,7 @@ impl Kvm {
             } => self.on_local_key(hid_usage, modifiers, down, ctx, now, &mut out),
             KvmHookEvent::Wheel { dx, dy } => match &self.remote {
                 Some(remote) => {
-                    self.command_tap = None;
+                    self.lone = None;
                     out.push(Action::ToTarget(
                         remote.peer_id.clone(),
                         WireMessage::Wheel {
@@ -779,7 +857,7 @@ impl Kvm {
         out: &mut Vec<Action>,
     ) -> bool {
         self.tap = None;
-        self.command_tap = None;
+        self.lone = None;
         if down {
             let modifiers = if self.remote.is_some() {
                 self.modifiers
@@ -833,8 +911,8 @@ impl Kvm {
     ) -> bool {
         let bit = modifier_bit(hid);
         let flagged = modifiers;
-        // Any other key press means Cmd is not being tapped.
-        let tapped = self.command_tap.take().filter(|(key, _)| *key == hid);
+        // Any other key press means the modifier is not being tapped.
+        let tapped = self.lone.take().filter(|(key, _)| *key == hid);
         // While away, the OS may not record swallowed keys, so track them here.
         let modifiers = if self.remote.is_some() {
             self.modifiers
@@ -877,19 +955,7 @@ impl Kvm {
                 self.tallies.push(Tally::Switch(Method::Shortcut));
                 return true;
             }
-            let combo = Combo {
-                hid_usage: hid,
-                modifiers,
-            };
-            if self
-                .remote
-                .as_ref()
-                .is_some_and(|r| r.options.local_shortcuts.contains(&combo))
-            {
-                if self.eat_keys.insert(hid) {
-                    self.lift_modifiers(out);
-                    out.push(Action::Replay(combo));
-                }
+            if self.shortcut(hid, modifiers, out) {
                 return true;
             }
             let is = |trigger: &SwitchTrigger| {
@@ -922,45 +988,224 @@ impl Kvm {
                 out.extend(self.toggle(None, ctx));
                 return true;
             }
+            // With Ctrl, Alt or Cmd/Win it is a shortcut; Shift alone types.
+            let here = self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.options.shortcuts_here);
+            if here && modifiers & !2 != 0 {
+                if self.eat_keys.insert(hid) {
+                    self.lift_modifiers(out);
+                    out.push(Action::Replay(Combo {
+                        hid_usage: hid,
+                        modifiers,
+                    }));
+                }
+                return true;
+            }
         }
         if !down && self.eat_keys.remove(&hid) {
             return true;
+        }
+        if !down {
+            if let Some(there) = self.translated.remove(&hid) {
+                self.send_overlaid(there, false, out);
+                if self.overlay.as_ref().is_some_and(|o| o.anchor == 0) {
+                    self.end_overlay(out);
+                }
+                return true;
+            }
         }
         let Some(remote) = &self.remote else {
             return false;
         };
         let windows_keys = remote.windows_keys;
-        let start_on_tap = remote.options.command_tap_opens_start;
+        let tap = remote.options.taps.get(&hid).copied();
         if down {
-            // Only Cmd itself, pressed with nothing else held.
-            if start_on_tap && matches!(hid, 0xE3 | 0xE7) && modifiers == 0 {
-                self.command_tap = Some((hid, now));
+            // Only the modifier itself, pressed with nothing else held.
+            if tap.is_some() && modifiers == 0 {
+                self.lone = Some((hid, now));
             }
             // A held key repeats, and is one key.
-            if self.sent_keys.insert(hid) {
+            let new = self.sent_keys.insert(hid);
+            if new {
                 self.tallies.push(Tally::Key);
-                if bit.is_none() {
-                    self.add_modifiers(hid, flagged & !self.modifiers, out);
+            }
+            if self.overlay.is_some() {
+                // Modifiers wait until the translated shortcut is over.
+                if bit.is_some() {
+                    return true;
                 }
+                if SWITCHER_KEYS.contains(&hid) {
+                    self.send_overlaid(hid, true, out);
+                    return true;
+                }
+                self.end_overlay(out);
+            }
+            if new && bit.is_none() {
+                self.add_modifiers(hid, flagged & !self.modifiers, out);
             }
             self.send_key(hid, true, out);
         } else if self.sent_keys.remove(&hid) {
+            if let Some(overlay) = &self.overlay {
+                if bit.is_some_and(|bit| overlay.anchor & bit != 0) {
+                    self.end_overlay(out);
+                } else if bit.is_none() {
+                    self.send_overlaid(hid, false, out);
+                }
+                return true;
+            }
             self.send_key(hid, false, out);
             for modifier in self.added.remove(&hid).unwrap_or_default() {
                 self.send_key(modifier, false, out);
             }
-            let quick = tapped.is_some_and(|(_, since)| now.duration_since(since) <= COMMAND_TAP);
-            if let (true, Some((_, start))) = (quick, windows_keys) {
-                // Unless Cmd is already mapped to the Windows key.
+            let quick = tapped.is_some_and(|(_, since)| now.duration_since(since) <= TAP_TIME);
+            if let (true, Some(there), Some(_)) = (quick, tap, windows_keys) {
+                let there = self.sent_as(there);
+                // Unless holding it already presses that key there.
                 let mapped = self.remote.as_ref().and_then(|r| r.keys.get(&hid));
-                if mapped.unwrap_or(&hid) != &start {
-                    self.tap_there(start, out);
+                if mapped.unwrap_or(&hid) != &there {
+                    self.tap_there(there, out);
                 }
             }
         } else {
             return false;
         }
         true
+    }
+
+    /// Applies a mapped shortcut. Returns whether `hid` was one.
+    fn shortcut(&mut self, hid: u16, modifiers: u8, out: &mut Vec<Action>) -> bool {
+        let Some(remote) = &self.remote else {
+            return false;
+        };
+        let pressed = Combo {
+            hid_usage: hid,
+            modifiers,
+        };
+        let translation = remote.options.shortcuts.iter().find(|s| s.from == pressed);
+        let Some(&Shortcut { from, to }) = translation else {
+            return false;
+        };
+        if remote.options.shortcuts_here || remote.windows_keys.is_none() {
+            return false;
+        }
+        if !self.translated.contains_key(&hid) {
+            self.tallies.push(Tally::Key);
+        }
+        let modifiers: Vec<u16> = (0xE0..=0xE3)
+            .filter(|&m| modifier_bit(m).is_some_and(|bit| to.modifiers & bit != 0))
+            .map(|m| self.sent_as(m))
+            .collect();
+        self.hold_there(&modifiers, out);
+        // Shift often changes during a window switch, so it does not end one.
+        let anchor = match from.modifiers & !2 {
+            0 => from.modifiers,
+            other => other,
+        };
+        self.overlay = Some(Overlay { modifiers, anchor });
+        self.translated.insert(hid, to.hid_usage);
+        self.send_overlaid(to.hid_usage, true, out);
+        true
+    }
+
+    /// The key to send so that `there` is pressed on the other device.
+    fn sent_as(&self, there: u16) -> u16 {
+        match self.remote.as_ref().and_then(|r| r.windows_keys) {
+            // Ctrl and the Windows key swap on arrival.
+            Some((ctrl, _)) if there == 0xE0 => ctrl,
+            Some((_, win)) if there == 0xE3 => win,
+            _ => there,
+        }
+    }
+
+    /// The modifiers the other device is holding, as sent.
+    fn modifiers_there(&self) -> Vec<u16> {
+        match (&self.overlay, &self.remote) {
+            (Some(overlay), _) => overlay.modifiers.clone(),
+            (None, Some(remote)) => self.mapped_held(&remote.keys),
+            (None, None) => Vec::new(),
+        }
+    }
+
+    /// The modifiers held here, as mapped for the other device.
+    fn mapped_held(&self, keys: &KeyMap) -> Vec<u16> {
+        let mut held: Vec<u16> = self
+            .held_there()
+            .filter(|&hid| modifier_bit(hid).is_some())
+            .map(|hid| *keys.get(&hid).unwrap_or(&hid))
+            .collect();
+        held.sort_unstable();
+        held.dedup();
+        held
+    }
+
+    /// Presses and releases until the other device holds exactly `wanted`.
+    fn hold_there(&self, wanted: &[u16], out: &mut Vec<Action>) {
+        let Some(remote) = &self.remote else {
+            return;
+        };
+        let mut held = self.modifiers_there();
+        let mask = |held: &[u16]| {
+            held.iter()
+                .filter_map(|&hid| modifier_bit(hid))
+                .fold(0, |all, bit| all | bit)
+        };
+        // Press first: the Windows key or Alt released on its own opens a menu.
+        for &hid_usage in wanted {
+            if !held.contains(&hid_usage) {
+                held.push(hid_usage);
+                let msg = WireMessage::KeyDown {
+                    hid_usage,
+                    modifiers: mask(&held),
+                };
+                out.push(Action::ToTarget(remote.peer_id.clone(), msg));
+            }
+        }
+        for hid_usage in held.clone() {
+            if !wanted.contains(&hid_usage) {
+                held.retain(|&h| h != hid_usage);
+                let msg = WireMessage::KeyUp {
+                    hid_usage,
+                    modifiers: mask(&held),
+                };
+                out.push(Action::ToTarget(remote.peer_id.clone(), msg));
+            }
+        }
+    }
+
+    /// Sends a key with the overlaid modifiers.
+    fn send_overlaid(&self, hid_usage: u16, down: bool, out: &mut Vec<Action>) {
+        let Some(remote) = &self.remote else {
+            return;
+        };
+        let modifiers = self
+            .modifiers_there()
+            .into_iter()
+            .filter_map(modifier_bit)
+            .fold(0, |all, bit| all | bit);
+        let msg = if down {
+            WireMessage::KeyDown {
+                hid_usage,
+                modifiers,
+            }
+        } else {
+            WireMessage::KeyUp {
+                hid_usage,
+                modifiers,
+            }
+        };
+        out.push(Action::ToTarget(remote.peer_id.clone(), msg));
+    }
+
+    /// Goes back to the modifiers that are actually held.
+    fn end_overlay(&mut self, out: &mut Vec<Action>) {
+        let Some(remote) = &self.remote else {
+            return;
+        };
+        let held = self.mapped_held(&remote.keys);
+        self.hold_there(&held, out);
+        self.overlay = None;
     }
 
     /// Presses and releases a key on the other device, as it is sent.
@@ -986,33 +1231,25 @@ impl Kvm {
     /// Releases the modifiers held on the other device, before a shortcut that
     /// stays here.
     fn lift_modifiers(&mut self, out: &mut Vec<Action>) {
-        let held: Vec<u16> = self
-            .held_there()
-            .filter(|&hid| modifier_bit(hid).is_some())
-            .collect();
-        if held.is_empty() {
-            return;
+        if !self.modifiers_there().is_empty() {
+            // Windows opens a menu when the Windows key or Alt is released with
+            // nothing in between.
+            if let Some((ctrl, _)) = self.remote.as_ref().and_then(|r| r.windows_keys) {
+                self.tap_there(ctrl, out);
+            }
+            self.hold_there(&[], out);
         }
-        // Windows opens a menu when the Windows key or Alt is released with
-        // nothing in between.
-        if let Some((ctrl, _)) = self.remote.as_ref().and_then(|r| r.windows_keys) {
-            self.tap_there(ctrl, out);
-        }
+        self.overlay = None;
         self.added.clear();
-        for hid in &held {
-            self.sent_keys.remove(hid);
-        }
-        for hid in held {
-            self.send_key(hid, false, out);
-        }
+        self.sent_keys.retain(|&hid| modifier_bit(hid).is_none());
     }
 
     /// Input that an app on this device typed. It goes to the controlled device
-    /// if asked to. Shortcuts are swapped as usual, not mapped, so that a paste
+    /// while shortcuts run here. Shortcuts are swapped as usual, not mapped, so that a paste
     /// stays a paste.
     pub fn on_app_input(&mut self, input: AppInput) -> (bool, Vec<Action>) {
         let mut out = Vec::new();
-        let Some(remote) = self.remote.as_ref().filter(|r| r.options.send_app_input) else {
+        let Some(remote) = self.remote.as_ref().filter(|r| r.options.shortcuts_here) else {
             return (false, out);
         };
         let peer = remote.peer_id.clone();
@@ -1893,7 +2130,7 @@ mod tests {
     }
 
     #[test]
-    fn modifiers_a_macro_only_flags_are_pressed_around_the_key() {
+    fn modifiers_only_flagged_on_a_key_are_pressed_around_it() {
         let flagged = [(0x19, 8, true), (0x19, 8, false)];
         let map = KeyMap::from([(0xE3, 0xE3)]);
         assert_eq!(
@@ -1945,7 +2182,7 @@ mod tests {
     #[test]
     fn tapping_command_opens_start() {
         let options = KeyboardOptions {
-            command_tap_opens_start: true,
+            taps: BTreeMap::from([(0xE3, 0xE3)]),
             ..KeyboardOptions::default()
         };
         let tap = [(0xE3, 8, true), (0xE3, 0, false)];
@@ -1965,26 +2202,97 @@ mod tests {
     }
 
     #[test]
-    fn a_local_shortcut_is_replayed_here() {
-        let combo = Combo {
-            hid_usage: 0x19,
-            modifiers: 1,
-        };
+    fn shortcuts_can_stay_on_this_device() {
         let (mut kvm, peers) = controlling(KeyboardOptions {
-            local_shortcuts: vec![combo],
+            shortcuts_here: true,
+            // Not used while shortcuts stay here.
+            shortcuts: vec![Shortcut {
+                from: combo(0x06, 8),
+                to: combo(0x3D, 4),
+            }],
             ..KeyboardOptions::default()
         });
         let now = Instant::now();
-        press(&mut kvm, &peers, &[(0xE0, 1, true)], now);
-        let actions = press(&mut kvm, &peers, &[(0x19, 1, true)], now);
-        assert!(actions.contains(&Action::Replay(combo)));
-        // Ctrl arrives on Windows as the Windows key: Ctrl is tapped first.
-        assert_eq!(
-            there(&actions),
-            vec![(0xE0, true), (0xE0, false), (0xE3, false)]
-        );
-        let released = press(&mut kvm, &peers, &[(0x19, 1, false), (0xE0, 0, false)], now);
+        press(&mut kvm, &peers, &[(0xE3, 8, true)], now);
+        let actions = press(&mut kvm, &peers, &[(0x06, 8, true)], now);
+        assert!(actions.contains(&Action::Replay(combo(0x06, 8))));
+        // Only the held modifier changes there, ending up released: the key
+        // never arrives.
+        let modifiers = there(&actions);
+        assert!(modifiers.iter().all(|&(hid, _)| hid == 0xE0));
+        assert_eq!(modifiers.last(), Some(&(0xE0, false)));
+        let released = press(&mut kvm, &peers, &[(0x06, 8, false), (0xE3, 0, false)], now);
         assert!(sent(&released).is_empty());
+        // Typing still goes across, capitals included.
+        let typed = press(&mut kvm, &peers, &[(0xE1, 2, true), (0x04, 2, true)], now);
+        assert_eq!(there(&typed), vec![(0xE1, true), (0x04, true)]);
+    }
+
+    fn combo(hid_usage: u16, modifiers: u8) -> Combo {
+        Combo {
+            hid_usage,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn a_translated_shortcut_holds_its_modifiers_until_command_is_released() {
+        // Cmd + Tab to Alt + Tab.
+        let (mut kvm, peers) = controlling(KeyboardOptions {
+            shortcuts: vec![Shortcut {
+                from: combo(0x2B, 8),
+                to: combo(0x2B, 4),
+            }],
+            ..KeyboardOptions::default()
+        });
+        let now = Instant::now();
+        press(&mut kvm, &peers, &[(0xE3, 8, true)], now);
+        let first = press(&mut kvm, &peers, &[(0x2B, 8, true), (0x2B, 8, false)], now);
+        assert_eq!(
+            there(&first),
+            vec![(0xE2, true), (0xE0, false), (0x2B, true), (0x2B, false)]
+        );
+        let again = press(&mut kvm, &peers, &[(0x2B, 8, true), (0x2B, 8, false)], now);
+        assert_eq!(there(&again), vec![(0x2B, true), (0x2B, false)]);
+        let done = press(&mut kvm, &peers, &[(0xE3, 0, false)], now);
+        assert_eq!(there(&done), vec![(0xE2, false)]);
+    }
+
+    #[test]
+    fn another_key_goes_back_to_the_modifiers_held() {
+        // Cmd + Q to Alt + F4, then Cmd + C.
+        let (mut kvm, peers) = controlling(KeyboardOptions {
+            shortcuts: vec![Shortcut {
+                from: combo(0x14, 8),
+                to: combo(0x3D, 4),
+            }],
+            ..KeyboardOptions::default()
+        });
+        let now = Instant::now();
+        let quit = [(0xE3, 8, true), (0x14, 8, true), (0x14, 8, false)];
+        press(&mut kvm, &peers, &quit, now);
+        let copy = press(&mut kvm, &peers, &[(0x06, 8, true)], now);
+        assert_eq!(
+            there(&copy),
+            vec![(0xE0, true), (0xE2, false), (0x06, true)]
+        );
+    }
+
+    #[test]
+    fn listed_shortcuts_from_earlier_builds_are_dropped() {
+        let old = r#"{"sendAppInput":true,"taps":{"227":227},"shortcuts":[
+            {"from":{"hidUsage":30,"modifiers":1},"to":null,"onMac":true},
+            {"from":{"hidUsage":43,"modifiers":8},"to":{"hidUsage":43,"modifiers":4}}]}"#;
+        let options: KeyboardOptions = serde_json::from_str(old).unwrap();
+        assert!(!options.shortcuts_here);
+        assert_eq!(options.taps.get(&0xE3), Some(&0xE3));
+        assert_eq!(
+            options.shortcuts,
+            vec![Shortcut {
+                from: combo(43, 8),
+                to: combo(43, 4)
+            }]
+        );
     }
 
     #[test]
@@ -1993,7 +2301,7 @@ mod tests {
         let (mut kvm, _) = controlling(KeyboardOptions::default());
         assert!(!kvm.on_app_input(text()).0);
         let (mut kvm, _) = controlling(KeyboardOptions {
-            send_app_input: true,
+            shortcuts_here: true,
             ..KeyboardOptions::default()
         });
         assert!(kvm.on_app_input(text()).0);

@@ -48,6 +48,7 @@ function keyName(hid: number) {
   if (hid >= 0x04 && hid <= 0x1d) return String.fromCharCode(65 + hid - 0x04);
   if (hid >= 0x1e && hid <= 0x27) return String((hid - 0x1d) % 10);
   if (hid >= 0x3a && hid <= 0x45) return `F${hid - 0x39}`;
+  if (hid === 0x29) return "Esc";
   return NAMED.find(([, h]) => h === hid)?.[2] ?? `Key ${hid}`;
 }
 

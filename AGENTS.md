@@ -28,6 +28,7 @@ This repository follows these guidelines and the engineering contract in [`docs/
 - Follow [`docs/STANDARDS.md`](docs/STANDARDS.md) for:
   - Cross-platform `PlatformDriver` parity (`crates/inputinsync-platform/src/macos.rs` & `windows.rs` symmetric HID keymaps, `set_cursor_locked`, and `tailscale_peers`). While another device controls the pointer, prevent local cursor movement from tracking remote motion; Windows parks it and consumes local events, while macOS hides and re-parks it when needed. Restore it in a balanced way on unlock.
   - One unit of relative movement is one macOS point; do not rescale it in the driver. Because macOS applies posted events late, the driver trusts the position it last set for 100 ms, until this device's own mouse moves.
+  - Key mappings (`key_map`, `keyboard`) are per peer and applied by the controlling computer in `kvm.rs`, with no protocol change. A preset never changes anything until chosen. Follow "Keyboard mapping" in `docs/DEVELOPER_INSTRUCTIONS.md`.
   - Pointer and scroll preferences are per peer, applied by the controlled computer in `kvm.rs`, and never change system settings. See "Pointer and scrolling" in `docs/DEVELOPER_INSTRUCTIONS.md`.
   - Zero mock or hardcoded synthetic peers (`CoreEngine` and `src/App.tsx` must reflect only live discovered, manually probed, or persisted paired peers).
   - Backward-compatible serialization (`Option<T>` / `#[serde(default)]` on `PersistedConfig` and `PeerDevice`).

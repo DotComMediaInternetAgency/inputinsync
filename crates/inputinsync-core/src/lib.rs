@@ -43,7 +43,7 @@ mod tabs;
 use kvm::{
     clean_keys, opposite, translate_key, windows_keys, wire_keys, Action, Ctx, Kvm, PeerView,
 };
-pub use kvm::{Combo, KeyMap, KeyboardOptions, WarpEffect};
+pub use kvm::{Combo, KeyMap, KeyboardOptions, Shortcut, WarpEffect};
 use mobile::{no_picture, stream_mirror, stream_pointer, MirrorView, FRAMES_IN_FLIGHT};
 pub use shortcuts::{ShortcutCheck, ShortcutSlot};
 pub use stats::{SavedSeconds, StatsSnapshot};
@@ -414,7 +414,6 @@ pub struct CoreEngine {
     tab_window: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
     runtime: OnceLock<Handle>,
     last_clipboard: RwLock<Option<String>>,
-    combo_recorder: std::sync::Mutex<Option<std::sync::mpsc::Sender<Option<Combo>>>>,
     /// Lock order: `state` before `peer_keys`.
     peer_keys: RwLock<HashMap<String, String>>,
     /// Address and name of online Tailscale peers, refreshed by a single poller.
@@ -548,7 +547,6 @@ impl CoreEngine {
             state: RwLock::new(snap),
             kvm_tx: RwLock::new(None),
             last_clipboard: RwLock::new(None),
-            combo_recorder: Default::default(),
             controller_link: Mutex::new(None),
             kvm: Mutex::new(Kvm::default()),
             stats: Mutex::new(Stats::load(
@@ -1178,49 +1176,11 @@ impl CoreEngine {
         {
             let mut s = self.state.write().unwrap();
             if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {
-                peer.keyboard = options;
+                peer.keyboard = options.clean();
                 self.persist(&s);
             }
         }
         self.snapshot()
-    }
-
-    /// Waits for the next shortcut pressed. The input hook reads it, ahead of
-    /// any app that has registered it. `None` after Esc or ten seconds.
-    pub fn record_combo(&self) -> Option<Combo> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        *self.combo_recorder.lock().unwrap() = Some(tx);
-        let combo = rx.recv_timeout(Duration::from_secs(10)).ok().flatten();
-        *self.combo_recorder.lock().unwrap() = None;
-        combo
-    }
-
-    /// Takes a key press for `record_combo`, if it is waiting for one.
-    fn recorded(&self, event: &KvmHookEvent) -> bool {
-        let KvmHookEvent::Key {
-            hid_usage,
-            modifiers,
-            down: true,
-        } = *event
-        else {
-            return false;
-        };
-        let mut recorder = self.combo_recorder.lock().unwrap();
-        if recorder.is_none() || hid_usage >= 0xE0 {
-            return false;
-        }
-        // Shift alone only types capitals; a function key needs nothing.
-        let cancel = hid_usage == 0x29;
-        if !cancel && modifiers & !2 == 0 && !(0x3A..=0x45).contains(&hid_usage) {
-            return false;
-        }
-        if let Some(tx) = recorder.take() {
-            let _ = tx.send((!cancel).then_some(Combo {
-                hid_usage,
-                modifiers,
-            }));
-        }
-        true
     }
 
     pub fn update_settings(&self) -> UpdateSettings {
@@ -2761,8 +2721,7 @@ pub async fn serve_kvm_peer_network(engine: Arc<CoreEngine>, kvm_port: u16, disc
 
     let hook_engine = Arc::clone(&engine);
     let hook: KvmHookCallback = Arc::new(move |event| {
-        hook_engine.recorded(&event)
-            || hook_engine.with_kvm(|kvm, ctx| kvm.on_hook(event, ctx, Instant::now()))
+        hook_engine.with_kvm(|kvm, ctx| kvm.on_hook(event, ctx, Instant::now()))
     });
     let app_engine = Arc::clone(&engine);
     let app_hook: AppInputCallback =
