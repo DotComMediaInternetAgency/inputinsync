@@ -5,6 +5,8 @@ and go up by `0.0.1` only when a release is approved.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-24
+
 ### Added
 
 - **Settings → Input → Pointer and Scrolling**, set per paired computer for when it controls this one:
