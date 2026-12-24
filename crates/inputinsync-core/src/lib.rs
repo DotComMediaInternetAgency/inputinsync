@@ -40,8 +40,8 @@ mod shortcuts;
 mod stats;
 mod tabs;
 
-pub use kvm::WarpEffect;
-use kvm::{opposite, translate_key, Action, Ctx, Kvm, PeerView};
+use kvm::{clean_keys, opposite, translate_key, wire_keys, Action, Ctx, Kvm, PeerView};
+pub use kvm::{KeyMap, WarpEffect};
 use mobile::{no_picture, stream_mirror, stream_pointer, MirrorView, FRAMES_IN_FLIGHT};
 pub use shortcuts::{ShortcutCheck, ShortcutSlot};
 pub use stats::{SavedSeconds, StatsSnapshot};
@@ -127,6 +127,10 @@ pub struct PeerDevice {
     /// Scroll speed, in percent, set here; `None` scrolls as far as the peer sent.
     #[serde(default)]
     pub scroll_speed: Option<u16>,
+    /// Modifier keys to send this peer while this device controls it. `None`
+    /// keeps the automatic swap.
+    #[serde(default)]
+    pub key_map: Option<KeyMap>,
 }
 
 /// Limits of a pointer speed chosen by hand, in percent.
@@ -1151,6 +1155,19 @@ impl CoreEngine {
         self.snapshot()
     }
 
+    /// Chooses the modifier keys a peer receives while this device controls
+    /// it, from the next switch on. `None` restores the automatic swap.
+    pub fn set_key_map(&self, peer_id: &str, map: Option<KeyMap>) -> HubSnapshot {
+        {
+            let mut s = self.state.write().unwrap();
+            if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {
+                peer.key_map = map.and_then(clean_keys);
+                self.persist(&s);
+            }
+        }
+        self.snapshot()
+    }
+
     pub fn update_settings(&self) -> UpdateSettings {
         self.state.read().unwrap().updates
     }
@@ -1307,6 +1324,7 @@ impl CoreEngine {
             pointer_speed: None,
             scroll_local_direction: false,
             scroll_speed: None,
+            key_map: None,
         });
     }
 
@@ -1442,6 +1460,7 @@ impl CoreEngine {
                 pointer_speed: None,
                 scroll_local_direction: false,
                 scroll_speed: None,
+                key_map: None,
             });
             id
         };
@@ -1592,6 +1611,7 @@ impl CoreEngine {
                     id: p.id.clone(),
                     edge: p.edge,
                     name: p.name.clone(),
+                    keys: wire_keys(p.key_map.as_ref(), &s.host_os, &p.os),
                 })
                 .collect();
             (

@@ -58,6 +58,18 @@ Devices pair with your approval and authenticate every connection, but **traffic
 
 Choosing one computer for direction and the other for speed gives a hybrid. Your system mouse and trackpad settings are not changed.
 
+### Keyboard
+
+**Settings → Keyboard** chooses which modifier keys another computer receives. Set it on the computer you type on, once per paired computer. It applies from the next switch.
+
+| Choice | Between macOS and Windows |
+| :--- | :--- |
+| Match shortcuts (default) | Command sends Ctrl, Control sends the Windows key |
+| Match key position | Command sends the Windows key, Control sends Ctrl |
+| Custom | Choose Ctrl, Alt or Windows/Command for each modifier, left and right separately |
+
+For example, leave left Command as Ctrl for copy and paste and set right Command to the Windows key for a macro.
+
 Clipboard Sync can be switched off to stop both outgoing clipboard polling and incoming clipboard updates.
 
 Windows clipboard sync uses the native clipboard API without launching shell helpers.

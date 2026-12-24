@@ -5,6 +5,7 @@ import TabSendSettings, { type TabSettings } from "./TabSendSettings";
 import { LoginItemSetting } from "./LoginItem";
 import Toggle from "./Toggle";
 import PointerScrollSettings, { type PointerPeer } from "./PointerScrollSettings";
+import KeyboardSettings, { type KeyboardPeer } from "./KeyboardSettings";
 import ShortcutRecorder from "./ShortcutRecorder";
 import type { Trigger as SwitchTrigger } from "./shortcuts";
 import { describeUpdate, useUpdateStatus } from "./UpdateBanner";
@@ -40,7 +41,7 @@ interface HubSnapshot {
   updates: { check: boolean; install: boolean };
   matchPointerSpeed: boolean;
   automaticPointerSpeeds: Record<string, number>;
-  peers: PointerPeer[];
+  peers: (PointerPeer & KeyboardPeer)[];
   permissions: { accessibility: boolean; screenRecording: boolean; inputMonitoring: boolean };
 }
 
@@ -211,6 +212,12 @@ export default function Settings() {
         matchPointerSpeed={hub.matchPointerSpeed}
         automaticSpeeds={hub.automaticPointerSpeeds}
         onMatchChange={(matchPointerSpeed) => updatePrefs({ matchPointerSpeed })}
+        onSaved={(next) => setHub(next as HubSnapshot)}
+      />
+
+      <KeyboardSettings
+        peers={hub.peers}
+        hostOs={hub.hostOs}
         onSaved={(next) => setHub(next as HubSnapshot)}
       />
 

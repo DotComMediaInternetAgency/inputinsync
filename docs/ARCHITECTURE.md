@@ -100,6 +100,8 @@ inputinsync/
 
 The controlled computer applies its per-peer pointer and scroll preferences to incoming movement before the driver injects it (`set_pointer_speed` and `set_scroll_settings` IPC commands).
 
+The controlling computer applies its per-peer modifier map to outgoing keys (`set_key_map` IPC command).
+
 ### 4.2 Sending a tab to a chosen device
 
 A shortcut opens a picker of paired devices with how each is reached (LAN, Tailscale or offline), and sends the front browser tab to the chosen one, or straight to a default device. It does not need a keyboard and mouse connection. The warp effect and wind sound play on both ends. See `docs/DEVELOPER_INSTRUCTIONS.md`, "Send a tab".

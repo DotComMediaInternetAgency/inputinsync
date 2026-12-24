@@ -99,6 +99,14 @@ These preferences describe how one paired computer's input behaves on this one. 
 - `PlatformDriver::natural_scrolling` defaults to `false`. macOS reads `com.apple.swipescrolldirection`. Windows does not read its per-device direction setting yet.
 - Add a new input preference in this order: `PeerDevice` with a serde default, `kvm.rs` with a test, the Tauri command, `PointerScrollSettings.tsx`, then these documents.
 
+### Keyboard mapping
+
+- `key_map` on `PeerDevice` maps a physical modifier (HID `0xE0`, `0xE2`–`0xE4`, `0xE6`, `0xE7`) to the one that peer receives. `None` keeps the automatic Ctrl and Cmd/Win swap.
+- Unlike pointer preferences, it is applied by the **controlling** computer (`set_key_map`, `kvm.rs`): it sends the value the peer's swap turns into the wanted key. So the protocol is unchanged, older peers work and the mobile controller is unaffected.
+- The map is fixed when control crosses over, so presses and releases always match.
+- InputInSync shortcuts match the physical keys, not the mapped ones.
+- A key that arrives flagged with a modifier that was never pressed (macro tools do this) gets that modifier pressed before it and released after it.
+
 ## 3. Treat persistence, protocol, and errors as contracts
 
 - Keep wire formats little-endian and update `docs/PROTOCOL.md` in the same change as any opcode or framing change. Add round-trip coverage for new protocol types.

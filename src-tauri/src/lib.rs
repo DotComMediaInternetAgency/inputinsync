@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use inputinsync_core::{
     serve_kvm_peer_network, serve_mobile_controller, CoreEngine, EdgeResistance, HubSnapshot,
-    LoginItem, SavedSeconds, ShortcutCheck, ShortcutSlot, StatsSnapshot, TabPicker, TabSettings,
-    TransportMode, UpdateSettings,
+    KeyMap, LoginItem, SavedSeconds, ShortcutCheck, ShortcutSlot, StatsSnapshot, TabPicker,
+    TabSettings, TransportMode, UpdateSettings,
 };
 use inputinsync_platform::{PermissionGuideContext, PermissionsStatus};
 use inputinsync_protocol::{AppHandoffRequest, SwitchTrigger};
@@ -220,6 +220,11 @@ fn set_scroll_settings(
     state
         .0
         .set_scroll_settings(&peer_id, local_direction, percent)
+}
+
+#[tauri::command]
+fn set_key_map(peer_id: String, map: Option<KeyMap>, state: State<'_, AppState>) -> HubSnapshot {
+    state.0.set_key_map(&peer_id, map)
 }
 
 #[tauri::command]
@@ -658,6 +663,7 @@ pub fn run() {
             open_login_items,
             set_pointer_speed,
             set_scroll_settings,
+            set_key_map,
             open_accessibility_settings,
             open_permission_guide,
             request_permission,

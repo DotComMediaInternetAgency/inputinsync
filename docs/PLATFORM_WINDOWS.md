@@ -41,7 +41,7 @@ This document covers all Windows-specific APIs, permissions, and behaviors for *
   - `PlaySoundW` has no volume control, so each warp volume (`0–100`, default `100`) is a scaled copy of the cue, built once and kept in memory. The **Border warp sound** preference gates playback.
 - **Injection & Keymaps (`SendInput`)**:
   - Translates incoming binary opcodes to `INPUT` structs (`MOUSEINPUT`, `KEYBDINPUT`) with `MOUSEEVENTF_MOVE`, `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`, `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL`, and symmetric USB HID ↔ Windows Virtual Key mappings (`vk_to_hid` / `hid_to_vk` covering `A–Z`, `0–9`, OEM punctuation, `VK_CAPITAL`, `F1–F12`, and navigation keys).
-  - **Modifier Translation**: Ctrl and Cmd/Win are swapped automatically when the two devices run different systems (in the Rust core).
+  - **Modifier Translation**: Ctrl and Cmd/Win are swapped automatically when the two devices run different systems (in the Rust core). **Settings → Keyboard** on the controlling computer can change this per peer.
 
 ---
 

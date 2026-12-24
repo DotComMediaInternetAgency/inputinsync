@@ -4,7 +4,7 @@
 //! Nothing here touches the OS or the network. Every call returns [`Action`]s,
 //! which the engine performs after releasing its locks.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use inputinsync_platform::{KvmHookEvent, Rect};
@@ -76,6 +76,8 @@ pub(crate) struct PeerView {
     pub id: String,
     pub edge: ScreenEdge,
     pub name: String,
+    /// What to send in place of this device's modifier keys, from `wire_keys`.
+    pub keys: KeyMap,
 }
 
 pub(crate) struct Ctx<'a> {
@@ -99,6 +101,8 @@ pub(crate) struct Ctx<'a> {
 struct Remote {
     peer_id: String,
     seq: u32,
+    /// Fixed for the visit, so that each release matches its press.
+    keys: KeyMap,
 }
 
 #[derive(Debug)]
@@ -154,6 +158,9 @@ pub(crate) struct Kvm {
     // This device controlling another one.
     remote: Option<Remote>,
     sent_keys: HashSet<u16>,
+    /// Modifiers pressed on a key's behalf, because it arrived flagged with
+    /// them although they were never pressed, as macro tools do.
+    added: HashMap<u16, Vec<u16>>,
     sent_buttons: HashSet<u8>,
     /// Buttons and keys that triggered a switch: their release is swallowed too.
     eat_buttons: HashSet<u8>,
@@ -195,6 +202,32 @@ fn modifier_bit(hid: u16) -> Option<u8> {
         0xE3 | 0xE7 => Some(8),
         _ => None,
     }
+}
+
+/// Which modifier a paired device receives for each one pressed here, as HID
+/// usages. Keys left out keep the automatic swap.
+pub type KeyMap = BTreeMap<u16, u16>;
+
+/// The modifiers that can be mapped: Ctrl, Alt and Cmd/Win on both sides.
+const MAPPABLE: [u16; 6] = [0xE0, 0xE2, 0xE3, 0xE4, 0xE6, 0xE7];
+
+/// Drops anything from `map` that is not a mappable modifier.
+pub(crate) fn clean_keys(map: KeyMap) -> Option<KeyMap> {
+    let map: KeyMap = map
+        .into_iter()
+        .filter(|(from, to)| MAPPABLE.contains(from) && MAPPABLE.contains(to))
+        .collect();
+    (!map.is_empty()).then_some(map)
+}
+
+/// Turns the keys the other device should receive into the keys to send it,
+/// which it swaps back with `translate_key` on arrival. This way the map also
+/// works with a device that knows nothing about it.
+pub(crate) fn wire_keys(map: Option<&KeyMap>, from_os: &str, to_os: &str) -> KeyMap {
+    map.into_iter()
+        .flatten()
+        .map(|(&from, &to)| (from, translate_key(to, 0, from_os, to_os).0))
+        .collect()
 }
 
 /// Swaps Ctrl and Cmd/Win between macOS and Windows, so that shortcuts such as
@@ -496,8 +529,10 @@ impl Kvm {
         self.remote = Some(Remote {
             peer_id: peer.id.clone(),
             seq: self.seq,
+            keys: peer.keys.clone(),
         });
         self.sent_keys.clear();
+        self.added.clear();
         self.sent_buttons.clear();
         out.push(Action::ToTarget(peer.id.clone(), message(self.seq)));
         out.push(Action::Lock(true));
@@ -511,6 +546,7 @@ impl Kvm {
             return;
         };
         self.sent_keys.clear();
+        self.added.clear();
         self.sent_buttons.clear();
         if tell {
             out.push(Action::ToTarget(remote.peer_id, WireMessage::ReleaseAll));
@@ -748,6 +784,7 @@ impl Kvm {
         out: &mut Vec<Action>,
     ) -> bool {
         let bit = modifier_bit(hid);
+        let flagged = modifiers;
         // While away, the OS may not record swallowed keys, so track them here.
         let modifiers = if self.remote.is_some() {
             self.modifiers
@@ -771,14 +808,8 @@ impl Kvm {
                     )
                 {
                     // Forward the release first so nothing stays held there.
-                    if let (Some(remote), true) = (&self.remote, self.sent_keys.remove(&hid)) {
-                        out.push(Action::ToTarget(
-                            remote.peer_id.clone(),
-                            WireMessage::KeyUp {
-                                hid_usage: hid,
-                                modifiers: self.modifiers,
-                            },
-                        ));
+                    if self.sent_keys.remove(&hid) {
+                        self.send_key(hid, false, out);
                     }
                     out.extend(self.toggle(None, ctx));
                     return false;
@@ -830,28 +861,100 @@ impl Kvm {
         if !down && self.eat_keys.remove(&hid) {
             return true;
         }
-        let Some(remote) = &self.remote else {
+        if self.remote.is_none() {
             return false;
-        };
-        let msg = if down {
+        }
+        if down {
             // A held key repeats, and is one key.
             if self.sent_keys.insert(hid) {
                 self.tallies.push(Tally::Key);
+                if bit.is_none() {
+                    self.add_modifiers(hid, flagged & !self.modifiers, out);
+                }
             }
-            WireMessage::KeyDown {
-                hid_usage: hid,
-                modifiers: self.modifiers,
-            }
+            self.send_key(hid, true, out);
         } else if self.sent_keys.remove(&hid) {
-            WireMessage::KeyUp {
-                hid_usage: hid,
-                modifiers: self.modifiers,
+            self.send_key(hid, false, out);
+            for modifier in self.added.remove(&hid).unwrap_or_default() {
+                self.send_key(modifier, false, out);
             }
         } else {
             return false;
+        }
+        true
+    }
+
+    /// Presses the modifiers that `key` is flagged with but that are not held.
+    fn add_modifiers(&mut self, key: u16, missing: u8, out: &mut Vec<Action>) {
+        // The left-hand Ctrl, Shift, Alt and Cmd/Win.
+        for modifier in 0xE0..=0xE3 {
+            if modifier_bit(modifier).is_some_and(|bit| missing & bit != 0) {
+                self.added.entry(key).or_default().push(modifier);
+                self.send_key(modifier, true, out);
+            }
+        }
+    }
+
+    /// Every key the other device is holding on this one's behalf, as named here.
+    fn held_there(&self) -> impl Iterator<Item = u16> + '_ {
+        self.sent_keys
+            .iter()
+            .chain(self.added.values().flatten())
+            .copied()
+    }
+
+    /// The modifier flags to send, as the mapped keys would produce them.
+    fn mapped_modifiers(&self, keys: &KeyMap) -> u8 {
+        let mapped = |hid| modifier_bit(*keys.get(&hid).unwrap_or(&hid)).unwrap_or(0);
+        let held = self.modifiers
+            | self
+                .added
+                .values()
+                .flatten()
+                .filter_map(|&hid| modifier_bit(hid))
+                .fold(0, |all, bit| all | bit);
+        (0xE0..=0xE3).fold(0, |all, left| {
+            let bit = modifier_bit(left).unwrap_or(0);
+            if held & bit == 0 {
+                return all;
+            }
+            let mut sides = self
+                .held_there()
+                .filter(|&hid| modifier_bit(hid) == Some(bit))
+                .peekable();
+            // Held since before leaving, so which side it is was not recorded.
+            if sides.peek().is_none() {
+                return all | mapped(left);
+            }
+            sides.fold(all, |all, hid| all | mapped(hid))
+        })
+    }
+
+    /// Sends a key, as mapped for the device being controlled. Call after
+    /// `sent_keys` and `added` are up to date.
+    fn send_key(&self, hid: u16, down: bool, out: &mut Vec<Action>) {
+        let Some(remote) = &self.remote else {
+            return;
+        };
+        let mapped = |hid: u16| *remote.keys.get(&hid).unwrap_or(&hid);
+        let hid_usage = mapped(hid);
+        // Two keys can map to one: it stays down until both are up.
+        if !down && self.held_there().any(|held| mapped(held) == hid_usage) {
+            return;
+        }
+        let modifiers = self.mapped_modifiers(&remote.keys);
+        let msg = if down {
+            WireMessage::KeyDown {
+                hid_usage,
+                modifiers,
+            }
+        } else {
+            WireMessage::KeyUp {
+                hid_usage,
+                modifiers,
+            }
         };
         out.push(Action::ToTarget(remote.peer_id.clone(), msg));
-        true
     }
 
     /// Handles input arriving from a controlling device.
@@ -1067,6 +1170,7 @@ mod tests {
             id: "peer-1".into(),
             edge,
             name: "Other".into(),
+            keys: KeyMap::new(),
         }]
     }
 
@@ -1541,6 +1645,89 @@ mod tests {
         };
         target.on_controller("me", down, os, &SCREEN, (9, 9));
         assert_eq!(target.on_link_lost("me"), vec![Action::Key(0xE1, 0, false)]);
+    }
+
+    /// What a Windows device ends up pressing for events from a Mac.
+    fn arrives(map: Option<KeyMap>, events: &[(u16, u8, bool)]) -> Vec<(u16, bool)> {
+        let mut peers = peer(ScreenEdge::Right);
+        peers[0].keys = wire_keys(map.as_ref(), "macos", "windows");
+        let mut kvm = Kvm::default();
+        kvm.toggle(None, &ctx(&peers));
+        let mut out = Vec::new();
+        for &(hid_usage, modifiers, down) in events {
+            let event = KvmHookEvent::Key {
+                hid_usage,
+                modifiers,
+                down,
+            };
+            let (_, actions) = kvm.on_local(event, &ctx(&peers), Instant::now());
+            for msg in sent(&actions) {
+                match msg {
+                    WireMessage::KeyDown {
+                        hid_usage,
+                        modifiers,
+                    } => out.push((
+                        translate_key(hid_usage, modifiers, "macos", "windows").0,
+                        true,
+                    )),
+                    WireMessage::KeyUp {
+                        hid_usage,
+                        modifiers,
+                    } => out.push((
+                        translate_key(hid_usage, modifiers, "macos", "windows").0,
+                        false,
+                    )),
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_key_map_chooses_what_each_modifier_sends() {
+        let command_v = [
+            (0xE3, 8, true),
+            (0x19, 8, true),
+            (0x19, 8, false),
+            (0xE3, 0, false),
+        ];
+        let pressed = |modifier| {
+            vec![
+                (modifier, true),
+                (0x19, true),
+                (0x19, false),
+                (modifier, false),
+            ]
+        };
+        assert_eq!(arrives(None, &command_v), pressed(0xE0));
+        let windows_key = KeyMap::from([(0xE3, 0xE3)]);
+        assert_eq!(arrives(Some(windows_key), &command_v), pressed(0xE3));
+    }
+
+    #[test]
+    fn a_shared_target_stays_down_until_both_keys_are_up() {
+        let map = KeyMap::from([(0xE0, 0xE0), (0xE3, 0xE0)]);
+        let events = [
+            (0xE0, 1, true),
+            (0xE3, 9, true),
+            (0xE0, 8, false),
+            (0xE3, 0, false),
+        ];
+        assert_eq!(
+            arrives(Some(map), &events),
+            vec![(0xE0, true), (0xE0, true), (0xE0, false)]
+        );
+    }
+
+    #[test]
+    fn modifiers_a_macro_only_flags_are_pressed_around_the_key() {
+        let flagged = [(0x19, 8, true), (0x19, 8, false)];
+        let map = KeyMap::from([(0xE3, 0xE3)]);
+        assert_eq!(
+            arrives(Some(map), &flagged),
+            vec![(0xE3, true), (0x19, true), (0x19, false), (0xE3, false)]
+        );
     }
 
     #[test]
