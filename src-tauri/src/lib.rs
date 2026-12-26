@@ -162,6 +162,16 @@ fn shortcut_suggestions(slot: ShortcutSlot, state: State<'_, AppState>) -> Vec<S
 }
 
 #[tauri::command]
+fn set_game_mode(enabled: bool, state: State<'_, AppState>) -> HubSnapshot {
+    state.0.set_game_mode(enabled)
+}
+
+#[tauri::command]
+fn resume_game(state: State<'_, AppState>) -> HubSnapshot {
+    state.0.resume_from_game()
+}
+
+#[tauri::command]
 fn set_shortcut_recording(recording: bool, state: State<'_, AppState>) {
     state.0.set_shortcut_recording(recording)
 }
@@ -665,6 +675,8 @@ pub fn run() {
             check_shortcut,
             shortcut_suggestions,
             set_shortcut_recording,
+            set_game_mode,
+            resume_game,
             set_double_click_window,
             set_preferences,
             get_login_item,

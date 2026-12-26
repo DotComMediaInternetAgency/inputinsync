@@ -85,3 +85,7 @@ This document covers all Windows-specific APIs, permissions, and behaviors for *
 ## 8. API & Tooling References
 
 - Use **Context7** (`antigravity-plugins-partners/plugin/context7`) for up-to-date `windows-rs`, GDI, UI Automation (`IUIAutomation`), and `tauri` crate documentation during driver implementation.
+
+## Game mode
+
+While paused, the hook thread unhooks both low-level hooks and hooks them again afterwards. A game is a program with a visible window inside an installed game's folder. Folders come from Steam and Epic's files, `XboxGames`, the GOG, Ubisoft and Rockstar registry keys, the Uninstall entries of game publishers, and the default EA, Amazon Games and itch.io folders. Toasts use the app identifier that the installer's shortcut carries.

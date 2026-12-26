@@ -17,8 +17,8 @@ use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use inputinsync_platform::{
-    is_web_url, native_driver, AppInputCallback, KvmHookCallback, KvmHookEvent, LoginItemStatus,
-    PermissionsStatus, PlatformDriver, PlatformError, Rect, TailnetPeer,
+    is_web_url, native_driver, AppInputCallback, Game, GameChoice, KvmHookCallback, KvmHookEvent,
+    LoginItemStatus, PermissionsStatus, PlatformDriver, PlatformError, Rect, TailnetPeer,
 };
 use inputinsync_protocol::{
     default_switch_presets, AppHandoffRequest, AppsListPayload, HandoffStatus, HostStatePayload,
@@ -34,12 +34,14 @@ use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Semaphore};
 
 mod auth;
+mod game;
 mod kvm;
 mod mobile;
 mod shortcuts;
 mod stats;
 mod tabs;
 
+use game::GameWatch;
 use kvm::{
     clean_keys, opposite, translate_key, windows_keys, wire_keys, Action, Ctx, Kvm, PeerView,
 };
@@ -214,6 +216,12 @@ pub struct HubSnapshot {
     /// Loudness of the warp sound, `0..=100`.
     pub warp_volume: u8,
     pub match_pointer_speed: bool,
+    /// Pause while a game runs.
+    #[serde(default)]
+    pub game_mode: bool,
+    /// The game InputInSync is paused for.
+    #[serde(default)]
+    pub paused_game: Option<String>,
     /// What Automatic currently means for each peer, in percent.
     pub automatic_pointer_speeds: HashMap<String, u16>,
     pub tab_send: TabSettings,
@@ -254,6 +262,7 @@ struct PersistedConfig {
     switch_trigger: Option<SwitchTrigger>,
     secondary_hotkey: Option<SwitchTrigger>,
     double_click_window_ms: Option<u16>,
+    game_mode: Option<bool>,
     clipboard_sync: Option<bool>,
     warp_sound: Option<bool>,
     #[serde(default)]
@@ -407,6 +416,9 @@ pub struct CoreEngine {
     controller_link: Mutex<Option<(String, mpsc::UnboundedSender<WireMessage>)>>,
     /// Lock order: `state` is never held while taking `kvm`.
     kvm: Mutex<Kvm>,
+    games: Mutex<GameWatch>,
+    /// Set while a game has paused InputInSync.
+    paused: AtomicBool,
     stats: Mutex<Stats>,
     screens: RwLock<Vec<Rect>>,
     effects: OnceLock<EffectHandler>,
@@ -521,6 +533,8 @@ impl CoreEngine {
             double_click_window_ms,
             switch_presets: default_switch_presets(),
             clipboard_sync: cfg.clipboard_sync.unwrap_or(true),
+            game_mode: cfg.game_mode.unwrap_or(false),
+            paused_game: None,
             warp_sound: cfg.warp_sound.unwrap_or(true),
             shared_control: cfg.shared_control.unwrap_or(true),
             edge_resistance: cfg.edge_resistance.unwrap_or_default(),
@@ -549,6 +563,8 @@ impl CoreEngine {
             last_clipboard: RwLock::new(None),
             controller_link: Mutex::new(None),
             kvm: Mutex::new(Kvm::default()),
+            games: Default::default(),
+            paused: AtomicBool::new(false),
             stats: Mutex::new(Stats::load(
                 config_path().map(|p| p.with_file_name("stats.json")),
             )),
@@ -597,6 +613,7 @@ impl CoreEngine {
             secondary_hotkey: Some(s.secondary_hotkey.clone()),
             double_click_window_ms: Some(s.double_click_window_ms),
             clipboard_sync: Some(s.clipboard_sync),
+            game_mode: Some(s.game_mode),
             warp_sound: Some(s.warp_sound),
             shared_control: Some(s.shared_control),
             edge_resistance: Some(s.edge_resistance),
@@ -1618,6 +1635,9 @@ impl CoreEngine {
     /// No lock is held while acting, because moving the pointer can call back
     /// into the input hook.
     fn with_kvm<T: KvmStep>(self: &Arc<Self>, step: impl FnOnce(&mut Kvm, &Ctx) -> T) -> bool {
+        if self.is_paused() {
+            return false;
+        }
         let (peers, primary, secondary, tab, text, window_ms, shared_control, resistance) = {
             let s = self.state.read().unwrap();
             let peers: Vec<PeerView> = s
@@ -1671,6 +1691,66 @@ impl CoreEngine {
         let (swallow, actions) = result.into_parts();
         self.perform(actions);
         swallow
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Turns game mode on or off; it applies to a game already running.
+    pub fn set_game_mode(self: &Arc<Self>, on: bool) -> HubSnapshot {
+        {
+            let mut s = self.state.write().unwrap();
+            s.game_mode = on;
+            self.persist(&s);
+        }
+        self.games.lock().unwrap().set_mode(on);
+        self.apply_pause();
+        self.snapshot()
+    }
+
+    /// Carries on although the game is still running.
+    pub fn resume_from_game(self: &Arc<Self>) -> HubSnapshot {
+        self.choose_game(GameChoice::Resume);
+        self.snapshot()
+    }
+
+    fn choose_game(self: &Arc<Self>, choice: GameChoice) {
+        if choice == GameChoice::TurnOn {
+            self.set_game_mode(true);
+            return;
+        }
+        self.games.lock().unwrap().choose(choice);
+        self.apply_pause();
+    }
+
+    fn observe_games(self: &Arc<Self>, running: &[Game]) {
+        let mode = self.state.read().unwrap().game_mode;
+        let notice = self.games.lock().unwrap().observe(running, mode);
+        self.apply_pause();
+        if let Some(notice) = notice {
+            self.driver.show_game_notice(&notice);
+        }
+    }
+
+    /// Brings everything in line with whether a game has paused InputInSync.
+    fn apply_pause(self: &Arc<Self>) {
+        let game = self.games.lock().unwrap().paused_for().map(str::to_string);
+        let pause = game.is_some();
+        self.state.write().unwrap().paused_game = game;
+        if pause == self.is_paused() {
+            return;
+        }
+        if pause {
+            // First hand the pointer and every held input back.
+            self.with_kvm(|kvm, ctx| kvm.pause(ctx));
+            self.paused.store(true, Ordering::SeqCst);
+        } else {
+            // What was copied during the game stays here.
+            *self.last_clipboard.write().unwrap() = self.driver.get_clipboard_text();
+            self.paused.store(false, Ordering::SeqCst);
+        }
+        self.driver.set_input_hooks_paused(pause);
     }
 
     fn link_lost(&self, peer_id: &str) {
@@ -2528,6 +2608,26 @@ fn dispatch_peer_message(
         WireMessage::AppHandoffReq(req) => return Some(eng.receive_tab(peer_id, req)),
         // Nothing else is accepted while this device is disconnected.
         _ if !wanted => {}
+        // Paused for a game: a pointer that arrives goes straight back.
+        WireMessage::PointerEnter {
+            edge,
+            x_norm,
+            y_norm,
+            seq,
+        } if eng.is_paused() => {
+            let pos_norm = match edge {
+                ScreenEdge::Left | ScreenEdge::Right => y_norm,
+                _ => x_norm,
+            };
+            return Some(WireMessage::EdgeLeave { seq, pos_norm });
+        }
+        WireMessage::Attach { seq, .. } if eng.is_paused() => {
+            return Some(WireMessage::EdgeLeave {
+                seq,
+                pos_norm: u16::MAX / 2,
+            });
+        }
+        _ if eng.is_paused() => {}
         WireMessage::TabPicker => eng.request_tab_picker(),
         WireMessage::TextPicker => eng.request_text_picker(),
         WireMessage::AppsListReq => return eng.apps_list().map(WireMessage::AppsListRes),
@@ -2736,6 +2836,28 @@ pub async fn serve_kvm_peer_network(engine: Arc<CoreEngine>, kvm_port: u16, disc
     };
     let mut hooks_ready = start_hooks(&engine);
 
+    let choice_engine = Arc::clone(&engine);
+    let runtime = Handle::current();
+    engine
+        .driver
+        .set_game_choice_handler(Arc::new(move |choice| {
+            // Notification buttons arrive on a system thread.
+            let engine = Arc::clone(&choice_engine);
+            runtime.spawn(async move { engine.choose_game(choice) });
+        }));
+    let game_engine = Arc::clone(&engine);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(4));
+        loop {
+            tick.tick().await;
+            let engine = Arc::clone(&game_engine);
+            let running = tokio::task::spawn_blocking(move || engine.driver.running_games()).await;
+            if let Ok(running) = running {
+                game_engine.observe_games(&running);
+            }
+        }
+    });
+
     let stats_engine = Arc::clone(&engine);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -2755,7 +2877,7 @@ pub async fn serve_kvm_peer_network(engine: Arc<CoreEngine>, kvm_port: u16, disc
         loop {
             tick.tick().await;
             let enabled = clip_engine.state.read().unwrap().clipboard_sync;
-            if !enabled {
+            if !enabled || clip_engine.is_paused() {
                 continue;
             }
             if let Some(cur) = clip_engine.driver.get_clipboard_text() {

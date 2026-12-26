@@ -30,6 +30,10 @@ struct DeviceRow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Entry {
+    /// What a game has paused.
+    Paused,
+    Resume,
+    GameMode,
     BringBack,
     /// The row with this index.
     Device(usize),
@@ -62,6 +66,9 @@ struct Model {
     devices: Vec<DeviceRow>,
     permission_needed: bool,
     update_available: bool,
+    /// The game InputInSync is paused for.
+    paused: Option<String>,
+    game_mode: bool,
     switches: Switches,
 }
 
@@ -73,7 +80,9 @@ impl Model {
         });
         Self {
             away,
-            devices: device_rows(&snap.peers),
+            devices: device_rows(&snap.peers, snap.paused_game.is_some()),
+            paused: snap.paused_game.clone(),
+            game_mode: snap.game_mode,
             // Screen Recording is optional, so it is not asked for here.
             permission_needed: !snap.permissions.accessibility
                 || !snap.permissions.input_monitoring,
@@ -89,11 +98,14 @@ impl Model {
 
     fn entries(&self) -> Vec<Entry> {
         let mut entries = Vec::new();
+        if self.paused.is_some() {
+            entries.extend([Entry::Paused, Entry::Resume, Entry::Separator]);
+        }
         if self.away.is_some() {
             entries.extend([Entry::BringBack, Entry::Separator]);
         }
         entries.extend((0..self.devices.len()).map(Entry::Device));
-        entries.extend([Entry::AddDevice, Entry::Separator]);
+        entries.extend([Entry::GameMode, Entry::AddDevice, Entry::Separator]);
         if self.permission_needed {
             entries.push(Entry::Permission);
         }
@@ -118,7 +130,7 @@ impl Model {
 }
 
 /// One row per paired device, or what was found while there is none.
-fn device_rows(peers: &[PeerDevice]) -> Vec<DeviceRow> {
+fn device_rows(peers: &[PeerDevice], paused: bool) -> Vec<DeviceRow> {
     let row = |peer: &PeerDevice, status: &str, action| DeviceRow {
         label: format!("{} · {status}", peer.name),
         action,
@@ -131,7 +143,9 @@ fn device_rows(peers: &[PeerDevice]) -> Vec<DeviceRow> {
     let mut rows: Vec<_> = paired
         .into_iter()
         .map(|p| {
-            if p.connected {
+            if p.connected && paused {
+                row(p, "Connected, paused", RowAction::None)
+            } else if p.connected {
                 row(p, "Connected", RowAction::Jump(p.id.clone()))
             } else {
                 row(p, "Standby", RowAction::None)
@@ -167,6 +181,9 @@ pub struct Tray {
     clipboard_sync: CheckMenuItem<Wry>,
     warp_sound: CheckMenuItem<Wry>,
     launch_at_login: CheckMenuItem<Wry>,
+    paused: MenuItem<Wry>,
+    resume: MenuItem<Wry>,
+    game_mode: CheckMenuItem<Wry>,
     bring_back: MenuItem<Wry>,
     add_device: MenuItem<Wry>,
     permission: MenuItem<Wry>,
@@ -230,6 +247,9 @@ impl Tray {
             clipboard_sync,
             warp_sound,
             launch_at_login,
+            paused: MenuItem::with_id(app, "paused", "", false, None::<&str>)?,
+            resume: item("resume_game", "Resume now", None)?,
+            game_mode: switch("game_mode", "Game mode")?,
             bring_back: item("bring_back", "", None)?,
             add_device: item("add_device", "Add device…", None)?,
             permission: item("permission", "Permission needed…", None)?,
@@ -254,6 +274,7 @@ impl Tray {
             (&self.clipboard_sync, model.switches.clipboard_sync),
             (&self.warp_sound, model.switches.warp_sound),
             (&self.launch_at_login, model.switches.launch_at_login),
+            (&self.game_mode, model.game_mode),
         ] {
             if item.is_checked()? != on {
                 item.set_checked(on)?;
@@ -262,6 +283,9 @@ impl Tray {
         let mut shown = self.shown.lock().unwrap();
         if shown.model == model {
             return Ok(());
+        }
+        if let Some(game) = &model.paused {
+            self.paused.set_text(format!("Paused: {game}"))?;
         }
         if let Some(name) = &model.away {
             self.bring_back
@@ -283,6 +307,9 @@ impl Tray {
             while self.menu.remove_at(0)?.is_some() {}
             for entry in entries {
                 let item: &dyn IsMenuItem<Wry> = match entry {
+                    Entry::Paused => &self.paused,
+                    Entry::Resume => &self.resume,
+                    Entry::GameMode => &self.game_mode,
                     Entry::BringBack => &self.bring_back,
                     Entry::Device(index) => &shown.rows[index],
                     Entry::AddDevice => &self.add_device,
@@ -394,6 +421,11 @@ fn on_click(app: &AppHandle, id: &str) {
         return;
     }
     match id {
+        "resume_game" => refresh(app, &engine.resume_from_game()),
+        "game_mode" => {
+            let on = !engine.snapshot().game_mode;
+            refresh(app, &engine.set_game_mode(on));
+        }
         "bring_back" => refresh(app, &engine.bring_pointer_back()),
         "shared_control" | "clipboard_sync" | "warp_sound" => toggle_preference(app, id),
         "launch_at_login" => toggle_login(app),
@@ -446,7 +478,7 @@ mod tests {
     }
 
     fn rows(peers: &[PeerDevice]) -> Vec<(String, RowAction)> {
-        let rows = device_rows(peers).into_iter();
+        let rows = device_rows(peers, false).into_iter();
         rows.map(|r| (r.label, r.action)).collect()
     }
 
@@ -483,11 +515,12 @@ mod tests {
     fn optional_items_appear_only_when_needed() {
         use Entry::*;
         let mut model = Model {
-            devices: device_rows(&[]),
+            devices: device_rows(&[], false),
             ..Model::default()
         };
         let usual = [
             Device(0),
+            GameMode,
             AddDevice,
             Separator,
             Open,
@@ -503,9 +536,11 @@ mod tests {
         model.away = Some("ASUS".into());
         model.permission_needed = true;
         model.update_available = true;
-        let mut all = vec![BringBack, Separator, Device(0), AddDevice, Separator];
+        model.paused = Some("Example Game".into());
+        let mut all = vec![Paused, Resume, Separator, BringBack, Separator];
+        all.extend([Device(0), GameMode, AddDevice, Separator]);
         all.extend([Permission, Update, Separator]);
-        all.extend(&usual[3..]);
+        all.extend(&usual[4..]);
         assert_eq!(model.entries(), all);
     }
 }

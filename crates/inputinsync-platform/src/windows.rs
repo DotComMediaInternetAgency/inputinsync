@@ -1,12 +1,13 @@
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 use inputinsync_protocol::{ActiveAppInfo, AppHandoffRequest, HandoffStatus, ScreenRegion};
 use windows_sys::Win32::Foundation::{
-    BOOL, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, BOOL, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
@@ -21,9 +22,13 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
+    RegCloseKey, RegDeleteKeyValueW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RRF_RT_REG_SZ,
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, CREATE_NO_WINDOW,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
     KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
@@ -36,22 +41,28 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, EnumWindows, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowsHookExW, ShowWindow, ASFW_ANY,
-    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    IsIconic, IsWindowVisible, PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW,
+    ShowWindow, UnhookWindowsHookEx, ASFW_ANY, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 use crate::{
-    encode_jpeg, HandoffOutcome, KvmHookCallback, KvmHookEvent, PermissionGuideContext,
-    PermissionsStatus, PlatformDriver, PlatformError, Rect, ScreenShot, TailnetPeer,
+    encode_jpeg, games, notify_win, Game, GameChoiceHandler, GameNotice, HandoffOutcome,
+    KvmHookCallback, KvmHookEvent, PermissionGuideContext, PermissionsStatus, PlatformDriver,
+    PlatformError, Rect, ScreenShot, TailnetPeer,
 };
 
 static WIN_HOOK_CB: OnceLock<KvmHookCallback> = OnceLock::new();
 static WIN_HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 static WIN_CURSOR_LOCKED: AtomicBool = AtomicBool::new(false);
+/// Both hooks are removed while this is set.
+static WIN_HOOKS_PAUSED: AtomicBool = AtomicBool::new(false);
+/// The thread that owns the hooks, or zero.
+static WIN_HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
 /// Marks input injected by InputInSync so that its own hooks ignore it.
 const INPUT_MARK: usize = 0x4949_5359;
@@ -70,6 +81,206 @@ fn hidden_command(program: &str) -> Command {
 
 fn wide_null(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn steam_path() -> Option<PathBuf> {
+    let key = wide_null(r"Software\Valve\Steam");
+    let value = wide_null("SteamPath");
+    let mut data = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&data) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    let len = data.iter().position(|&c| c == 0)?;
+    (status == ERROR_SUCCESS).then(|| PathBuf::from(String::from_utf16_lossy(&data[..len])))
+}
+
+/// A registry text value, or empty.
+fn registry_text(root: HKEY, key: &str, value: &str) -> String {
+    let key = wide_null(key);
+    let value = wide_null(value);
+    let mut data = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&data) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    let len = data.iter().position(|&c| c == 0).unwrap_or(0);
+    if status == ERROR_SUCCESS {
+        String::from_utf16_lossy(&data[..len])
+    } else {
+        String::new()
+    }
+}
+
+fn registry_subkeys(root: HKEY, key: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    unsafe {
+        let mut handle: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(root, wide_null(key).as_ptr(), 0, KEY_READ, &mut handle) != ERROR_SUCCESS {
+            return names;
+        }
+        let mut name = [0u16; 256];
+        for index in 0.. {
+            let mut len = name.len() as u32;
+            let status = RegEnumKeyExW(
+                handle,
+                index,
+                name.as_mut_ptr(),
+                &mut len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if status != ERROR_SUCCESS {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&name[..len as usize]));
+        }
+        RegCloseKey(handle);
+    }
+    names
+}
+
+fn folder_name(path: &str) -> &str {
+    let path = path.trim_end_matches(['\\', '/']);
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Games that the registry knows: GOG, Ubisoft and Rockstar's own keys, and the
+/// installed programs of game publishers (EA, Battle.net, Riot and others).
+fn registry_games() -> Vec<games::Installed> {
+    let mut found = Vec::new();
+    let machine = HKEY_LOCAL_MACHINE;
+    for software in [r"SOFTWARE\WOW6432Node", "SOFTWARE"] {
+        for (parent, name, location) in [
+            (r"GOG.com\Games", "gameName", "path"),
+            (r"Ubisoft\Launcher\Installs", "", "InstallDir"),
+            ("Rockstar Games", "", "InstallFolder"),
+        ] {
+            let parent = format!(r"{software}\{parent}");
+            for id in registry_subkeys(machine, &parent) {
+                let key = format!(r"{parent}\{id}");
+                let dir = registry_text(machine, &key, location);
+                let mut title = match name {
+                    "" => folder_name(&dir).to_string(),
+                    value => registry_text(machine, &key, value),
+                };
+                // Rockstar names its keys after the game.
+                if parent.ends_with("Rockstar Games") {
+                    title = id;
+                }
+                found.extend(games::recorded(&title, &dir));
+            }
+        }
+    }
+    let uninstall = r"Microsoft\Windows\CurrentVersion\Uninstall";
+    for (root, software) in [
+        (machine, "SOFTWARE"),
+        (machine, r"SOFTWARE\WOW6432Node"),
+        (HKEY_CURRENT_USER, "SOFTWARE"),
+    ] {
+        let parent = format!(r"{software}\{uninstall}");
+        for id in registry_subkeys(root, &parent) {
+            let key = format!(r"{parent}\{id}");
+            found.extend(games::uninstall_entry(
+                &registry_text(root, &key, "DisplayName"),
+                &registry_text(root, &key, "Publisher"),
+                &registry_text(root, &key, "InstallLocation"),
+            ));
+        }
+    }
+    found
+}
+
+unsafe extern "system" fn window_owner_cb(hwnd: HWND, list: LPARAM) -> BOOL {
+    if IsWindowVisible(hwnd) != 0 {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let pids = &mut *(list as *mut Vec<u32>);
+        if !pids.contains(&pid) {
+            pids.push(pid);
+        }
+    }
+    1
+}
+
+fn process_path(pid: u32) -> Option<PathBuf> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        (ok != 0).then(|| PathBuf::from(String::from_utf16_lossy(&name[..len as usize])))
+    }
+}
+
+/// Where EA, Amazon Games and itch.io install by default.
+fn game_folders() -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = ('C'..='Z')
+        .flat_map(|drive| {
+            [
+                r"EA Games",
+                r"Program Files\EA Games",
+                r"Amazon Games\Library",
+            ]
+            .map(|folder| PathBuf::from(format!(r"{drive}:\{folder}")))
+        })
+        .collect();
+    folders.extend(std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(r"itch\apps")));
+    folders
+}
+
+/// Installed games that own a window.
+fn running_games() -> Vec<Game> {
+    let installed = games::installed(|| {
+        let data = std::env::var_os("ProgramData").map(PathBuf::from);
+        games::Sources {
+            steam: steam_path(),
+            epic: data.map(|d| d.join(r"Epic\EpicGamesLauncher\Data\Manifests")),
+            xbox: ('C'..='Z')
+                .map(|drive| PathBuf::from(format!(r"{drive}:\XboxGames")))
+                .collect(),
+            folders: game_folders(),
+            records: registry_games(),
+        }
+    });
+    let mut pids: Vec<u32> = Vec::new();
+    unsafe {
+        EnumWindows(
+            Some(window_owner_cb),
+            (&mut pids as *mut Vec<u32>) as LPARAM,
+        )
+    };
+    let mut found: Vec<Game> = Vec::new();
+    for exe in pids.into_iter().filter_map(process_path) {
+        if let Some(game) = games::owner(&exe, &installed) {
+            if !found.iter().any(|g| g.id == game.id) {
+                found.push(game);
+            }
+        }
+    }
+    found
 }
 
 fn current_win_modifiers() -> u8 {
@@ -821,14 +1032,34 @@ impl PlatformDriver for WindowsDriver {
         }
         let (ready, started) = std::sync::mpsc::channel();
         std::thread::spawn(move || unsafe {
-            let mouse =
-                SetWindowsHookExW(WH_MOUSE_LL, Some(win_mouse_hook), std::ptr::null_mut(), 0);
-            let keys =
-                SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_kb_hook), std::ptr::null_mut(), 0);
-            let ok = !mouse.is_null() && !keys.is_null();
+            WIN_HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+            let install = || {
+                let mouse =
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(win_mouse_hook), std::ptr::null_mut(), 0);
+                let keys =
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_kb_hook), std::ptr::null_mut(), 0);
+                (mouse, keys)
+            };
+            let remove = |(mouse, keys): (HHOOK, HHOOK)| {
+                UnhookWindowsHookEx(mouse);
+                UnhookWindowsHookEx(keys);
+            };
+            let mut hooks = (!WIN_HOOKS_PAUSED.load(Ordering::SeqCst)).then(install);
+            let ok = hooks.is_none_or(|(mouse, keys)| !mouse.is_null() && !keys.is_null());
             let _ = ready.send(ok);
             let mut msg: MSG = std::mem::zeroed();
-            while ok && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+            while ok && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == WM_APP {
+                    match (WIN_HOOKS_PAUSED.load(Ordering::SeqCst), hooks) {
+                        (true, Some(installed)) => {
+                            remove(installed);
+                            hooks = None;
+                        }
+                        (false, None) => hooks = Some(install()),
+                        _ => {}
+                    }
+                }
+            }
         });
         if !started.recv().unwrap_or(false) {
             WIN_HOOK_STARTED.store(false, Ordering::SeqCst);
@@ -871,6 +1102,26 @@ impl PlatformDriver for WindowsDriver {
             move_cursor_to(w / 2, h / 2);
         }
         Ok(())
+    }
+
+    fn set_input_hooks_paused(&self, paused: bool) {
+        WIN_HOOKS_PAUSED.store(paused, Ordering::SeqCst);
+        let thread = WIN_HOOK_THREAD.load(Ordering::SeqCst);
+        if thread != 0 {
+            unsafe { PostThreadMessageW(thread, WM_APP, 0, 0) };
+        }
+    }
+
+    fn running_games(&self) -> Vec<Game> {
+        running_games()
+    }
+
+    fn set_game_choice_handler(&self, handler: GameChoiceHandler) {
+        notify_win::set_handler(handler);
+    }
+
+    fn show_game_notice(&self, notice: &GameNotice) {
+        notify_win::show(notice);
     }
 
     fn list_active_apps(&self) -> Result<Vec<ActiveAppInfo>, PlatformError> {

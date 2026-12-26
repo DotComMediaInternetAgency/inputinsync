@@ -58,6 +58,19 @@ Devices pair with your approval and authenticate every connection, but **traffic
 
 Choosing one computer for direction and the other for speed gives a hybrid. Your system mouse and trackpad settings are not changed.
 
+### Game mode
+
+Turn on **Game mode** in **Settings → General** or the tray menu, and InputInSync pauses while a game runs and resumes when you close it. With it off, a notification asks when a game starts: turn Game mode on, pause just this once, or carry on. **Resume now** carries on until that game closes.
+
+While paused, no input crosses in either direction, the keyboard and mouse hooks are removed, and clipboard sync, screen mirroring and mobile control stop. **Send a tab** and text sharing keep working.
+
+Games are recognised from the records the launchers keep:
+
+- **Windows:** Steam, Epic, Xbox, GOG, EA, Ubisoft, Battle.net, Riot, Rockstar, Amazon Games and itch.io.
+- **macOS:** Steam, Epic, GOG, Battle.net, itch.io and any app categorised as a game.
+
+A game installed on its own, outside these, is not recognised on Windows. Allow InputInSync's notifications to get the question.
+
 ### Keys
 
 **Settings → Keys** maps this computer's keys to another computer's. Set it on the computer you type on, once per paired computer. A change applies from the next switch.

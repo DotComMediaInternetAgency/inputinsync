@@ -26,10 +26,14 @@ objc2-core-video = "0.3"
 objc2-foundation = "0.3"
 objc2-screen-capture-kit = "0.3"
 objc2-service-management = "0.3"
+objc2-user-notifications = "0.3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tracing.workspace = true
 windows = { version = "0.62", features = [
+  "Data_Xml_Dom",
+  "Foundation",
+  "UI_Notifications",
   "Win32_System_Com",
   "Win32_System_Ole",
   "Win32_System_Variant",

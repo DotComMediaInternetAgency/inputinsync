@@ -49,6 +49,8 @@ interface HubSnapshot {
   tabSend: TabSettings;
   updates: { check: boolean; install: boolean };
   matchPointerSpeed: boolean;
+  gameMode: boolean;
+  pausedGame: string | null;
   automaticPointerSpeeds: Record<string, number>;
   peers: (PointerPeer & KeyboardPeer)[];
   permissions: { accessibility: boolean; screenRecording: boolean; inputMonitoring: boolean };
@@ -209,6 +211,30 @@ export default function Settings() {
             </span>
             <Toggle checked={hub.sharedControl} onChange={(sharedControl) => updatePrefs({ sharedControl })} />
           </label>
+          <label className="flex items-center justify-between gap-2 text-body-md cursor-pointer">
+            <span className="flex flex-col">
+              <span>Game mode</span>
+              <span className="text-body-sm text-dark-outline">Pause while any game is running</span>
+            </span>
+            <Toggle
+              checked={hub.gameMode}
+              onChange={(enabled) =>
+                invoke<HubSnapshot>("set_game_mode", { enabled }).then(setHub).catch(() => {})
+              }
+            />
+          </label>
+          {hub.pausedGame && (
+            <div className="flex items-center justify-between gap-2 text-body-sm text-dark-primary">
+              <span>Paused: {hub.pausedGame}</span>
+              <button
+                type="button"
+                onClick={() => invoke<HubSnapshot>("resume_game").then(setHub).catch(() => {})}
+                className="shrink-0 rounded border border-dark-outline-variant bg-dark-surface-container-high text-dark-on-surface px-2 py-1"
+              >
+                Resume now
+              </button>
+            </div>
+          )}
           <label className="flex items-center justify-between text-body-md cursor-pointer">
             <span>Border warp sound</span>
             <Toggle checked={hub.warpSound} onChange={(warpSound) => updatePrefs({ warpSound })} />

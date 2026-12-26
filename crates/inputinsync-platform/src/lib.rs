@@ -9,14 +9,21 @@ use inputinsync_protocol::{ActiveAppInfo, AppHandoffRequest, HandoffStatus, Scre
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod games;
 #[cfg(target_os = "macos")]
 mod login_mac;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
+mod notify_mac;
+#[cfg(target_os = "windows")]
+mod notify_win;
+#[cfg(target_os = "macos")]
 mod screen_mac;
 #[cfg(target_os = "windows")]
 mod windows;
+
+pub use games::{Game, GameChoice, GameChoiceHandler, GameNotice};
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
@@ -364,6 +371,15 @@ pub trait PlatformDriver: Send + Sync {
     }
 
     fn start_kvm_hook(&self, callback: KvmHookCallback) -> Result<(), PlatformError>;
+    /// Takes the input hooks out while paused, and puts them back afterwards.
+    fn set_input_hooks_paused(&self, _paused: bool) {}
+    /// The installed games that are running now.
+    fn running_games(&self) -> Vec<Game> {
+        Vec::new()
+    }
+    /// Receives the buttons pressed on game notifications.
+    fn set_game_choice_handler(&self, _handler: GameChoiceHandler) {}
+    fn show_game_notice(&self, _notice: &GameNotice) {}
     /// Every active monitor.
     fn screens(&self) -> Vec<Rect>;
     fn cursor_position(&self) -> (i32, i32);

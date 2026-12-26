@@ -5,6 +5,15 @@ and go up by `0.0.1` only when a release is approved.
 
 ## [Unreleased]
 
+### Added
+
+- **Game mode** pauses InputInSync while a game is running: no input crosses in either direction,
+  the keyboard and mouse hooks are removed, and clipboard sync and screen mirroring stop. It resumes
+  when you close the game. A notification asks when a game starts with Game mode off. Games from
+  Steam, Epic, Xbox, GOG, EA, Ubisoft, Battle.net, Riot, Rockstar, Amazon Games and itch.io are
+  recognised on Windows; Steam, Epic, GOG, Battle.net, itch.io and apps categorised as games on
+  macOS.
+
 ## [0.1.1] - 2026-12-24
 
 ### Added

@@ -35,6 +35,9 @@ impl CoreEngine {
     }
 
     pub(crate) fn mobile_input(self: &Arc<Self>, msg: WireMessage) {
+        if self.is_paused() {
+            return;
+        }
         if let Some(peer_id) = self.remote_peer() {
             self.forward_input(&peer_id, msg);
             return;
@@ -148,6 +151,10 @@ impl CoreEngine {
         region: ScreenRegion,
         after: u64,
     ) -> Option<(u64, WireMessage)> {
+        // No screen capture while a game is being played.
+        if self.is_paused() {
+            return Some((0, no_picture(0, 0)));
+        }
         let engine = Arc::clone(self);
         let width = max_width.clamp(320, 1920);
         let captured =

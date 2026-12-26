@@ -1,5 +1,7 @@
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
@@ -25,9 +27,9 @@ use foreign_types_shared::ForeignType;
 use inputinsync_protocol::{ActiveAppInfo, AppHandoffRequest, HandoffStatus, ScreenRegion};
 
 use crate::{
-    login_mac, AppInput, AppInputCallback, HandoffOutcome, KvmHookCallback, KvmHookEvent,
-    LoginItemStatus, PermissionGuideContext, PermissionsStatus, PlatformDriver, PlatformError,
-    Rect, ScreenShot, TailnetPeer,
+    games, login_mac, notify_mac, AppInput, AppInputCallback, Game, GameChoiceHandler, GameNotice,
+    HandoffOutcome, KvmHookCallback, KvmHookEvent, LoginItemStatus, PermissionGuideContext,
+    PermissionsStatus, PlatformDriver, PlatformError, Rect, ScreenShot, TailnetPeer,
 };
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -35,8 +37,107 @@ extern "C" {
     fn AXIsProcessTrusted() -> bool;
 }
 
+extern "C" {
+    fn proc_listallpids(buffer: *mut c_void, size: i32) -> i32;
+    fn proc_pidpath(pid: i32, buffer: *mut c_void, size: u32) -> i32;
+}
+
+/// The programs running now.
+fn process_paths() -> Vec<PathBuf> {
+    let mut pids = vec![0i32; 8192];
+    let size = std::mem::size_of_val(pids.as_slice()) as i32;
+    let count = unsafe { proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(count.max(0) as usize);
+    let mut buffer = [0u8; 4096];
+    pids.iter()
+        .filter_map(|&pid| {
+            let len = unsafe { proc_pidpath(pid, buffer.as_mut_ptr().cast(), 4096) };
+            (len > 0).then(|| PathBuf::from(OsStr::from_bytes(&buffer[..len as usize])))
+        })
+        .collect()
+}
+
+/// Whether an app's `Info.plist`, text or binary, puts it among the games.
+fn categorised_as_game(plist: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"public.app-category.";
+    plist.windows(PREFIX.len()).enumerate().any(|(at, window)| {
+        window == PREFIX
+            && plist[at + PREFIX.len()..]
+                .iter()
+                .take_while(|b| b.is_ascii_lowercase() || **b == b'-')
+                .copied()
+                .collect::<Vec<u8>>()
+                .ends_with(b"games")
+    })
+}
+
+/// GOG puts a record inside its apps; Blizzard one beside theirs.
+fn from_game_store(app: &Path) -> bool {
+    let gog = std::fs::read_dir(app.join("Contents/Resources")).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("goggame-") && name.ends_with(".info")
+        })
+    });
+    let blizzard = app.file_stem().is_some_and(|name| name != "Battle.net")
+        && app
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .any(|dir| dir.join(".build.info").is_file());
+    gog || blizzard
+}
+
+/// The game that `exe` is the main program of, going by its app's category or
+/// the store it came from.
+fn app_game(exe: &Path) -> Option<Game> {
+    let contents = exe.parent().filter(|p| p.ends_with("MacOS"))?.parent()?;
+    let app = contents.parent()?;
+    if app.extension()? != "app" || app.starts_with("/System") {
+        return None;
+    }
+    let plist = std::fs::read(contents.join("Info.plist")).ok()?;
+    (categorised_as_game(&plist) || from_game_store(app)).then(|| Game {
+        id: app.to_string_lossy().to_lowercase(),
+        name: app
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    })
+}
+
+fn running_games() -> Vec<Game> {
+    let installed = games::installed(|| {
+        let support = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library/Application Support"));
+        games::Sources {
+            steam: support.as_ref().map(|s| s.join("Steam")),
+            epic: support
+                .as_ref()
+                .map(|s| s.join("Epic/EpicGamesLauncher/Data/Manifests")),
+            xbox: Vec::new(),
+            folders: support.map(|s| s.join("itch/apps")).into_iter().collect(),
+            records: Vec::new(),
+        }
+    });
+    let mut found: Vec<Game> = Vec::new();
+    for exe in process_paths() {
+        let game = games::owner(&exe, &installed).or_else(|| app_game(&exe));
+        if let Some(game) = game {
+            if !found.iter().any(|g| g.id == game.id) {
+                found.push(game);
+            }
+        }
+    }
+    found
+}
+
 static CURSOR_LOCKED: AtomicBool = AtomicBool::new(false);
 static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
+/// Both taps are removed while this is set.
+static HOOKS_PAUSED: AtomicBool = AtomicBool::new(false);
 /// Injected mouse buttons currently held, as a bit mask.
 static HELD_BUTTONS: AtomicU8 = AtomicU8::new(0);
 static LAST_CLICK_MS: AtomicU64 = AtomicU64::new(0);
@@ -1031,96 +1132,110 @@ impl PlatformDriver for MacOsDriver {
                 CGEventType::FlagsChanged,
             ];
 
-            let tap = CGEventTap::new(
-                CGEventTapLocation::HID,
-                CGEventTapPlacement::HeadInsertEventTap,
-                CGEventTapOptions::Default,
-                events,
-                move |_proxy, etype, ev| {
-                    if ev.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == EVENT_MARK
-                    {
-                        return CallbackResult::Keep;
-                    }
-                    let mods = Self::flags_to_modifiers(ev.get_flags());
-                    let field = |f| ev.get_integer_value_field(f);
-                    let button = |button: u8, down: bool| {
-                        callback(KvmHookEvent::Button {
-                            button,
-                            modifiers: mods,
-                            down,
-                        })
-                    };
-                    let key = |hid_usage: u16, down: bool| {
-                        callback(KvmHookEvent::Key {
-                            hid_usage,
-                            modifiers: mods,
-                            down,
-                        })
-                    };
-                    let other = || field(EventField::MOUSE_EVENT_BUTTON_NUMBER).clamp(2, 16) as u8;
-                    let keycode = || field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
-                    let swallow =
-                        match etype {
-                            CGEventType::LeftMouseDown => button(0, true),
-                            CGEventType::LeftMouseUp => button(0, false),
-                            CGEventType::RightMouseDown => button(1, true),
-                            CGEventType::RightMouseUp => button(1, false),
-                            CGEventType::OtherMouseDown => button(other(), true),
-                            CGEventType::OtherMouseUp => button(other(), false),
-                            CGEventType::ScrollWheel => callback(KvmHookEvent::Wheel {
-                                dx: field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2) as i16,
-                                dy: field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1) as i16,
-                            }),
-                            CGEventType::KeyDown => Self::macos_keycode_to_hid(keycode())
-                                .is_some_and(|hid| key(hid, true)),
-                            CGEventType::KeyUp => Self::macos_keycode_to_hid(keycode())
-                                .is_some_and(|hid| key(hid, false)),
-                            CGEventType::FlagsChanged => Self::modifier_key(keycode())
-                                .is_some_and(|(hid, bit)| key(hid, mods & bit != 0)),
-                            CGEventType::MouseMoved
-                            | CGEventType::LeftMouseDragged
-                            | CGEventType::RightMouseDragged
-                            | CGEventType::OtherMouseDragged => {
-                                forget_placed();
-                                let location = ev.location();
-                                let swallow = callback(KvmHookEvent::PointerMove {
-                                    x: location.x as i32,
-                                    y: location.y as i32,
-                                    dx: field(EventField::MOUSE_EVENT_DELTA_X) as i32,
-                                    dy: field(EventField::MOUSE_EVENT_DELTA_Y) as i32,
-                                });
-                                if swallow {
-                                    Self::keep_parked();
-                                }
-                                swallow
-                            }
-                            _ => false,
-                        };
-
-                    if swallow {
-                        CallbackResult::Drop
-                    } else {
-                        CallbackResult::Keep
-                    }
-                },
-            );
-            let Ok((tap, source)) = tap.and_then(|tap| {
-                let source = tap.mach_port().create_runloop_source(0)?;
-                Ok((tap, source))
-            }) else {
-                HOOK_STARTED.store(false, Ordering::SeqCst);
-                return;
-            };
-            CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
+            // Built anew after a pause, which removes it.
             loop {
+                while HOOKS_PAUSED.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                let tap = CGEventTap::new(
+                    CGEventTapLocation::HID,
+                    CGEventTapPlacement::HeadInsertEventTap,
+                    CGEventTapOptions::Default,
+                    events.clone(),
+                    {
+                        let callback = callback.clone();
+                        move |_proxy, etype, ev| {
+                            if ev.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA)
+                                == EVENT_MARK
+                            {
+                                return CallbackResult::Keep;
+                            }
+                            let mods = Self::flags_to_modifiers(ev.get_flags());
+                            let field = |f| ev.get_integer_value_field(f);
+                            let button = |button: u8, down: bool| {
+                                callback(KvmHookEvent::Button {
+                                    button,
+                                    modifiers: mods,
+                                    down,
+                                })
+                            };
+                            let key = |hid_usage: u16, down: bool| {
+                                callback(KvmHookEvent::Key {
+                                    hid_usage,
+                                    modifiers: mods,
+                                    down,
+                                })
+                            };
+                            let other =
+                                || field(EventField::MOUSE_EVENT_BUTTON_NUMBER).clamp(2, 16) as u8;
+                            let keycode = || field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+                            let swallow = match etype {
+                                CGEventType::LeftMouseDown => button(0, true),
+                                CGEventType::LeftMouseUp => button(0, false),
+                                CGEventType::RightMouseDown => button(1, true),
+                                CGEventType::RightMouseUp => button(1, false),
+                                CGEventType::OtherMouseDown => button(other(), true),
+                                CGEventType::OtherMouseUp => button(other(), false),
+                                CGEventType::ScrollWheel => callback(KvmHookEvent::Wheel {
+                                    dx: field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2)
+                                        as i16,
+                                    dy: field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1)
+                                        as i16,
+                                }),
+                                CGEventType::KeyDown => Self::macos_keycode_to_hid(keycode())
+                                    .is_some_and(|hid| key(hid, true)),
+                                CGEventType::KeyUp => Self::macos_keycode_to_hid(keycode())
+                                    .is_some_and(|hid| key(hid, false)),
+                                CGEventType::FlagsChanged => Self::modifier_key(keycode())
+                                    .is_some_and(|(hid, bit)| key(hid, mods & bit != 0)),
+                                CGEventType::MouseMoved
+                                | CGEventType::LeftMouseDragged
+                                | CGEventType::RightMouseDragged
+                                | CGEventType::OtherMouseDragged => {
+                                    forget_placed();
+                                    let location = ev.location();
+                                    let swallow = callback(KvmHookEvent::PointerMove {
+                                        x: location.x as i32,
+                                        y: location.y as i32,
+                                        dx: field(EventField::MOUSE_EVENT_DELTA_X) as i32,
+                                        dy: field(EventField::MOUSE_EVENT_DELTA_Y) as i32,
+                                    });
+                                    if swallow {
+                                        Self::keep_parked();
+                                    }
+                                    swallow
+                                }
+                                _ => false,
+                            };
+
+                            if swallow {
+                                CallbackResult::Drop
+                            } else {
+                                CallbackResult::Keep
+                            }
+                        }
+                    },
+                );
+                let Ok((tap, source)) = tap.and_then(|tap| {
+                    let source = tap.mach_port().create_runloop_source(0)?;
+                    Ok((tap, source))
+                }) else {
+                    HOOK_STARTED.store(false, Ordering::SeqCst);
+                    return;
+                };
+                CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
                 // macOS switches a tap off if a callback is ever slow, so keep
                 // switching it back on.
-                tap.enable();
-                CFRunLoop::run_in_mode(
-                    unsafe { kCFRunLoopDefaultMode },
-                    Duration::from_secs(1),
-                    false,
-                );
+                while !HOOKS_PAUSED.load(Ordering::SeqCst) {
+                    tap.enable();
+                    CFRunLoop::run_in_mode(
+                        unsafe { kCFRunLoopDefaultMode },
+                        Duration::from_millis(250),
+                        false,
+                    );
+                }
+                CFRunLoop::get_current().remove_source(&source, unsafe { kCFRunLoopCommonModes });
+                drop(tap);
             }
         });
         Ok(())
@@ -1137,70 +1252,99 @@ impl PlatformDriver for MacOsDriver {
             return Ok(());
         }
         std::thread::spawn(move || {
-            // Apps post their events here, past the hardware tap.
-            let tap = CGEventTap::new(
-                CGEventTapLocation::Session,
-                CGEventTapPlacement::HeadInsertEventTap,
-                CGEventTapOptions::Default,
-                vec![CGEventType::KeyDown, CGEventType::KeyUp],
-                move |_proxy, etype, ev| {
-                    let field = |f| ev.get_integer_value_field(f);
-                    let source = field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID);
-                    // Only while the pointer is away. Hardware has no source
-                    // process; our own events are marked.
-                    if !CURSOR_LOCKED.load(Ordering::SeqCst)
-                        || source == 0
-                        || field(EventField::EVENT_SOURCE_USER_DATA) == EVENT_MARK
-                    {
-                        return CallbackResult::Keep;
-                    }
-                    let keycode = field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
-                    let down = matches!(etype, CGEventType::KeyDown);
-                    let modifiers = Self::flags_to_modifiers(ev.get_flags());
-                    let hid_usage = Self::macos_keycode_to_hid(keycode);
-                    // With Ctrl or Cmd it is a shortcut, not text.
-                    let text = (modifiers & (1 | 8) == 0)
-                        .then(|| typed_text(ev, keycode, modifiers))
-                        .flatten();
-                    let input = match (text, hid_usage) {
-                        (Some(text), _) if down => AppInput::Text(text),
-                        (Some(_), hid) => AppInput::Key {
-                            hid_usage: hid.unwrap_or(0),
-                            modifiers,
-                            down,
-                        },
-                        (None, Some(hid_usage)) => AppInput::Key {
-                            hid_usage,
-                            modifiers,
-                            down,
-                        },
-                        (None, None) => return CallbackResult::Keep,
-                    };
-                    if callback(input) {
-                        CallbackResult::Drop
-                    } else {
-                        CallbackResult::Keep
-                    }
-                },
-            );
-            let Ok((tap, source)) = tap.and_then(|tap| {
-                let source = tap.mach_port().create_runloop_source(0)?;
-                Ok((tap, source))
-            }) else {
-                STARTED.store(false, Ordering::SeqCst);
-                return;
-            };
-            CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
+            // Built anew after a pause, which removes it.
             loop {
-                tap.enable();
-                CFRunLoop::run_in_mode(
-                    unsafe { kCFRunLoopDefaultMode },
-                    Duration::from_secs(1),
-                    false,
+                while HOOKS_PAUSED.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                // Apps post their events here, past the hardware tap.
+                let tap = CGEventTap::new(
+                    CGEventTapLocation::Session,
+                    CGEventTapPlacement::HeadInsertEventTap,
+                    CGEventTapOptions::Default,
+                    vec![CGEventType::KeyDown, CGEventType::KeyUp],
+                    {
+                        let callback = callback.clone();
+                        move |_proxy, etype, ev| {
+                            let field = |f| ev.get_integer_value_field(f);
+                            let source = field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID);
+                            // Only while the pointer is away. Hardware has no source
+                            // process; our own events are marked.
+                            if !CURSOR_LOCKED.load(Ordering::SeqCst)
+                                || source == 0
+                                || field(EventField::EVENT_SOURCE_USER_DATA) == EVENT_MARK
+                            {
+                                return CallbackResult::Keep;
+                            }
+                            let keycode = field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+                            let down = matches!(etype, CGEventType::KeyDown);
+                            let modifiers = Self::flags_to_modifiers(ev.get_flags());
+                            let hid_usage = Self::macos_keycode_to_hid(keycode);
+                            // With Ctrl or Cmd it is a shortcut, not text.
+                            let text = (modifiers & (1 | 8) == 0)
+                                .then(|| typed_text(ev, keycode, modifiers))
+                                .flatten();
+                            let input = match (text, hid_usage) {
+                                (Some(text), _) if down => AppInput::Text(text),
+                                (Some(_), hid) => AppInput::Key {
+                                    hid_usage: hid.unwrap_or(0),
+                                    modifiers,
+                                    down,
+                                },
+                                (None, Some(hid_usage)) => AppInput::Key {
+                                    hid_usage,
+                                    modifiers,
+                                    down,
+                                },
+                                (None, None) => return CallbackResult::Keep,
+                            };
+                            if callback(input) {
+                                CallbackResult::Drop
+                            } else {
+                                CallbackResult::Keep
+                            }
+                        }
+                    },
                 );
+                let Ok((tap, source)) = tap.and_then(|tap| {
+                    let source = tap.mach_port().create_runloop_source(0)?;
+                    Ok((tap, source))
+                }) else {
+                    STARTED.store(false, Ordering::SeqCst);
+                    return;
+                };
+                CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
+                // macOS switches a tap off if a callback is ever slow, so keep
+                // switching it back on.
+                while !HOOKS_PAUSED.load(Ordering::SeqCst) {
+                    tap.enable();
+                    CFRunLoop::run_in_mode(
+                        unsafe { kCFRunLoopDefaultMode },
+                        Duration::from_millis(250),
+                        false,
+                    );
+                }
+                CFRunLoop::get_current().remove_source(&source, unsafe { kCFRunLoopCommonModes });
+                drop(tap);
             }
         });
         Ok(())
+    }
+
+    fn set_input_hooks_paused(&self, paused: bool) {
+        HOOKS_PAUSED.store(paused, Ordering::SeqCst);
+    }
+
+    fn running_games(&self) -> Vec<Game> {
+        running_games()
+    }
+
+    fn set_game_choice_handler(&self, handler: GameChoiceHandler) {
+        notify_mac::set_handler(handler);
+    }
+
+    fn show_game_notice(&self, notice: &GameNotice) {
+        notify_mac::show(notice);
     }
 
     fn screens(&self) -> Vec<Rect> {

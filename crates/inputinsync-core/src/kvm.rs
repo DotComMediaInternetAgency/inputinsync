@@ -1541,6 +1541,31 @@ impl Kvm {
         out
     }
 
+    /// Ends any control in either direction, for a game that is starting.
+    pub fn pause(&mut self, ctx: &Ctx) -> Vec<Action> {
+        let mut out = Vec::new();
+        self.leave(true, &mut out);
+        if let Some(c) = &self.controlled {
+            let (x, y) = ctx.cursor;
+            if let Some((x_norm, y_norm)) = position_on_screen(ctx.screens, x, y) {
+                let pos_norm = match c.entry_edge {
+                    ScreenEdge::Left | ScreenEdge::Right => y_norm,
+                    _ => x_norm,
+                };
+                let leave = WireMessage::EdgeLeave {
+                    seq: c.seq,
+                    pos_norm,
+                };
+                out.push(Action::ToController(c.peer_id.clone(), leave));
+            }
+            self.release_injected(&mut out);
+        }
+        // Nothing held now will be seen to come up.
+        self.held_buttons.clear();
+        self.eat_keys.clear();
+        out
+    }
+
     /// Frees the pointer and every held input when a link goes away.
     pub fn on_link_lost(&mut self, peer_id: &str) -> Vec<Action> {
         let mut out = self.abandon(peer_id);
