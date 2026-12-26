@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "inputinsync"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "inputinsync-core",
  "inputinsync-platform",
@@ -1817,7 +1817,7 @@ dependencies = [
 
 [[package]]
 name = "inputinsync-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "dirs 6.0.0",
@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "inputinsync-platform"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "block2",
  "core-foundation",
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "inputinsync-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",

@@ -5,6 +5,8 @@ and go up by `0.0.1` only when a release is approved.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-26
+
 ### Added
 
 - **Game mode** pauses InputInSync while a game is running: no input crosses in either direction,
