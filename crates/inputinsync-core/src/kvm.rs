@@ -1541,7 +1541,7 @@ impl Kvm {
         out
     }
 
-    /// Ends any control in either direction, for a game that is starting.
+    /// Ends any control in either direction, before pausing.
     pub fn pause(&mut self, ctx: &Ctx) -> Vec<Action> {
         let mut out = Vec::new();
         self.leave(true, &mut out);

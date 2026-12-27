@@ -216,7 +216,7 @@ pub struct HubSnapshot {
     /// Loudness of the warp sound, `0..=100`.
     pub warp_volume: u8,
     pub match_pointer_speed: bool,
-    /// Pause while a game runs.
+    /// Paused for as long as this is on.
     #[serde(default)]
     pub game_mode: bool,
     /// The game InputInSync is paused for.
@@ -1697,47 +1697,48 @@ impl CoreEngine {
         self.paused.load(Ordering::SeqCst)
     }
 
-    /// Turns game mode on or off; it applies to a game already running.
+    /// Game mode pauses at once and until it is turned off.
     pub fn set_game_mode(self: &Arc<Self>, on: bool) -> HubSnapshot {
         {
             let mut s = self.state.write().unwrap();
             s.game_mode = on;
             self.persist(&s);
         }
-        self.games.lock().unwrap().set_mode(on);
+        if !on {
+            self.games.lock().unwrap().resume();
+        }
         self.apply_pause();
         self.snapshot()
     }
 
-    /// Carries on although the game is still running.
+    /// Ends any pause, which turns game mode off.
     pub fn resume_from_game(self: &Arc<Self>) -> HubSnapshot {
-        self.choose_game(GameChoice::Resume);
-        self.snapshot()
+        self.set_game_mode(false)
     }
 
     fn choose_game(self: &Arc<Self>, choice: GameChoice) {
-        if choice == GameChoice::TurnOn {
-            self.set_game_mode(true);
-            return;
-        }
         self.games.lock().unwrap().choose(choice);
         self.apply_pause();
     }
 
     fn observe_games(self: &Arc<Self>, running: &[Game]) {
-        let mode = self.state.read().unwrap().game_mode;
-        let notice = self.games.lock().unwrap().observe(running, mode);
+        let notice = self.games.lock().unwrap().observe(running);
         self.apply_pause();
-        if let Some(notice) = notice {
+        // With game mode on it is paused already, so there is nothing to ask.
+        if let Some(notice) = notice.filter(|_| !self.state.read().unwrap().game_mode) {
             self.driver.show_game_notice(&notice);
         }
     }
 
-    /// Brings everything in line with whether a game has paused InputInSync.
+    /// Brings everything in line with game mode and the game being played.
     fn apply_pause(self: &Arc<Self>) {
         let game = self.games.lock().unwrap().paused_for().map(str::to_string);
-        let pause = game.is_some();
-        self.state.write().unwrap().paused_game = game;
+        let pause = {
+            let mut s = self.state.write().unwrap();
+            let pause = s.game_mode || game.is_some();
+            s.paused_game = game;
+            pause
+        };
         if pause == self.is_paused() {
             return;
         }
@@ -1746,7 +1747,7 @@ impl CoreEngine {
             self.with_kvm(|kvm, ctx| kvm.pause(ctx));
             self.paused.store(true, Ordering::SeqCst);
         } else {
-            // What was copied during the game stays here.
+            // What was copied during the pause stays here.
             *self.last_clipboard.write().unwrap() = self.driver.get_clipboard_text();
             self.paused.store(false, Ordering::SeqCst);
         }
@@ -2834,6 +2835,8 @@ pub async fn serve_kvm_peer_network(engine: Arc<CoreEngine>, kvm_port: u16, disc
                 .start_app_input_hook(Arc::clone(&app_hook))
                 .is_ok()
     };
+    // Game mode left on pauses from the start, before any hook is installed.
+    engine.apply_pause();
     let mut hooks_ready = start_hooks(&engine);
 
     let choice_engine = Arc::clone(&engine);

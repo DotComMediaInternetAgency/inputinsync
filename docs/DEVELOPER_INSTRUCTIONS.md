@@ -131,6 +131,8 @@ When adding a mapping feature, change `kvm.rs` with a test, then the Tauri comma
 
 One global switch (`game_mode`, saved); there are no per-game choices. `paused_game` is runtime state.
 
+- **Game mode on** pauses at once and until turned off, with no detection needed, including from startup (before the hooks are installed). **Resume now** turns it off. With it off, a detected game only asks, and pauses if told, until that game closes.
+
 - **Detection** is `PlatformDriver::running_games` (`games.rs` and each driver), polled every 4 s. A game is gone after three checks without it (`game.rs`).
 - **Launchers:** add one in `games.rs` (rules and tests) and the driver that reads its record. Never count a launcher itself (`not_a_game`) or a broad folder (`too_broad`), since that would pause all the time. Amazon Games, EA and itch.io are found in their default folders.
 - **Pausing** (`apply_pause`) first ends control in both directions (`Kvm::pause`), then removes the input hooks (`set_input_hooks_paused`), and stops clipboard sync, mobile input and screen capture. Tabs and text still work.

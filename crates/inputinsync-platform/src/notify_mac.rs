@@ -83,7 +83,6 @@ fn category(id: &str, notice: &GameNotice) -> Retained<UNNotificationCategory> {
 fn category_id(notice: &GameNotice) -> &'static str {
     match notice {
         GameNotice::Ask(_) => "game-ask",
-        GameNotice::Paused(_) => "game-paused",
     }
 }
 
@@ -99,11 +98,8 @@ pub(crate) fn set_handler(handler: GameChoiceHandler) {
         center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         // The centre does not keep its delegate alive.
         std::mem::forget(delegate);
-        let categories = [
-            GameNotice::Ask(String::new()),
-            GameNotice::Paused(String::new()),
-        ]
-        .map(|notice| category(category_id(&notice), &notice));
+        let categories =
+            [GameNotice::Ask(String::new())].map(|notice| category(category_id(&notice), &notice));
         center.setNotificationCategories(&NSSet::from_retained_slice(&categories));
     });
 }

@@ -17,17 +17,14 @@ pub struct Game {
 pub enum GameNotice {
     /// A game started while game mode is off.
     Ask(String),
-    /// Game mode paused InputInSync for this game.
-    Paused(String),
 }
 
 /// What was pressed on a notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameChoice {
-    TurnOn,
+    /// Pause until that game closes.
     PauseOnce,
     NotNow,
-    Resume,
 }
 
 pub type GameChoiceHandler = std::sync::Arc<dyn Fn(GameChoice) + Send + Sync>;
@@ -36,25 +33,21 @@ impl GameNotice {
     pub(crate) fn title(&self) -> String {
         match self {
             Self::Ask(name) => format!("Game detected: {name}"),
-            Self::Paused(name) => format!("Paused for {name}"),
         }
     }
 
     pub(crate) fn body(&self) -> &'static str {
         match self {
             Self::Ask(_) => "Pause InputInSync while you play?",
-            Self::Paused(_) => "Resumes when you close the game.",
         }
     }
 
     pub(crate) fn buttons(&self) -> &'static [(GameChoice, &'static str)] {
         match self {
             Self::Ask(_) => &[
-                (GameChoice::TurnOn, "Turn on Game mode"),
-                (GameChoice::PauseOnce, "Pause once"),
+                (GameChoice::PauseOnce, "Pause until it closes"),
                 (GameChoice::NotNow, "Not now"),
             ],
-            Self::Paused(_) => &[(GameChoice::Resume, "Resume now")],
         }
     }
 }
@@ -62,15 +55,13 @@ impl GameNotice {
 impl GameChoice {
     pub(crate) fn id(self) -> &'static str {
         match self {
-            Self::TurnOn => "game-turn-on",
             Self::PauseOnce => "game-pause-once",
             Self::NotNow => "game-not-now",
-            Self::Resume => "game-resume",
         }
     }
 
     pub(crate) fn from_id(id: &str) -> Option<Self> {
-        [Self::TurnOn, Self::PauseOnce, Self::NotNow, Self::Resume]
+        [Self::PauseOnce, Self::NotNow]
             .into_iter()
             .find(|choice| choice.id() == id)
     }

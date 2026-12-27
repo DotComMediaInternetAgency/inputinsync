@@ -21,8 +21,8 @@ impl GameWatch {
         Some(&game.name)
     }
 
-    /// Takes the games running now; `mode` is whether game mode is on.
-    pub fn observe(&mut self, running: &[Game], mode: bool) -> Option<GameNotice> {
+    /// Takes the games running now, and asks about one that has just started.
+    pub fn observe(&mut self, running: &[Game]) -> Option<GameNotice> {
         if let Some(current) = &self.current {
             if running.iter().any(|g| g.id == current.id) {
                 self.misses = 0;
@@ -36,28 +36,19 @@ impl GameWatch {
         }
         let game = running.first()?;
         self.current = Some(game.clone());
-        self.paused = mode;
-        Some(if mode {
-            GameNotice::Paused(game.name.clone())
-        } else {
-            GameNotice::Ask(game.name.clone())
-        })
+        Some(GameNotice::Ask(game.name.clone()))
     }
 
-    /// A button on a notification. Nothing happens once the game has closed.
+    /// A button on the notification. Nothing happens once the game has closed.
     pub fn choose(&mut self, choice: GameChoice) {
-        if self.current.is_some() {
-            match choice {
-                GameChoice::TurnOn | GameChoice::PauseOnce => self.paused = true,
-                GameChoice::Resume => self.paused = false,
-                GameChoice::NotNow => {}
-            }
+        if self.current.is_some() && choice == GameChoice::PauseOnce {
+            self.paused = true;
         }
     }
 
-    /// The setting changed; it applies to a game already running.
-    pub fn set_mode(&mut self, on: bool) {
-        self.paused = on && self.current.is_some();
+    /// Ends a pause; the game is not asked about again while it runs.
+    pub fn resume(&mut self) {
+        self.paused = false;
     }
 }
 
@@ -73,34 +64,35 @@ mod tests {
     }
 
     #[test]
-    fn with_game_mode_off_it_asks_and_pauses_only_if_told() {
+    fn it_asks_once_and_pauses_only_if_told() {
         let mut watch = GameWatch::default();
-        let asked = watch.observe(&[game("A")], false);
+        let asked = watch.observe(&[game("A")]);
         assert_eq!(asked, Some(GameNotice::Ask("A".into())));
         assert_eq!(watch.paused_for(), None);
-        assert_eq!(watch.observe(&[game("A")], false), None);
+        assert_eq!(watch.observe(&[game("A")]), None);
         watch.choose(GameChoice::PauseOnce);
         assert_eq!(watch.paused_for(), Some("A"));
     }
 
     #[test]
-    fn with_game_mode_on_it_pauses_until_the_game_closes() {
+    fn a_pause_lasts_until_the_game_closes() {
         let mut watch = GameWatch::default();
-        let told = watch.observe(&[game("A")], true);
-        assert_eq!(told, Some(GameNotice::Paused("A".into())));
-        watch.observe(&[], true);
-        watch.observe(&[], true);
+        watch.observe(&[game("A")]);
+        watch.choose(GameChoice::PauseOnce);
+        watch.observe(&[]);
+        watch.observe(&[]);
         assert_eq!(watch.paused_for(), Some("A"));
-        watch.observe(&[], true);
+        watch.observe(&[]);
         assert_eq!(watch.paused_for(), None);
     }
 
     #[test]
     fn resuming_lasts_until_that_game_closes() {
         let mut watch = GameWatch::default();
-        watch.observe(&[game("A")], true);
-        watch.choose(GameChoice::Resume);
-        assert_eq!(watch.observe(&[game("A")], true), None);
+        watch.observe(&[game("A")]);
+        watch.choose(GameChoice::PauseOnce);
+        watch.resume();
+        assert_eq!(watch.observe(&[game("A")]), None);
         assert_eq!(watch.paused_for(), None);
     }
 

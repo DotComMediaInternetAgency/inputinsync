@@ -30,7 +30,7 @@ struct DeviceRow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Entry {
-    /// What a game has paused.
+    /// Why InputInSync is paused.
     Paused,
     Resume,
     GameMode,
@@ -66,7 +66,7 @@ struct Model {
     devices: Vec<DeviceRow>,
     permission_needed: bool,
     update_available: bool,
-    /// The game InputInSync is paused for.
+    /// The line saying InputInSync is paused.
     paused: Option<String>,
     game_mode: bool,
     switches: Switches,
@@ -78,10 +78,15 @@ impl Model {
             let peer = snap.peers.iter().find(|p| &p.id == id);
             peer.map_or_else(|| "the other computer".into(), |p| p.name.clone())
         });
+        let paused = if snap.game_mode {
+            Some("Paused: Game mode".to_string())
+        } else {
+            snap.paused_game.as_ref().map(|g| format!("Paused: {g}"))
+        };
         Self {
             away,
-            devices: device_rows(&snap.peers, snap.paused_game.is_some()),
-            paused: snap.paused_game.clone(),
+            devices: device_rows(&snap.peers, paused.is_some()),
+            paused,
             game_mode: snap.game_mode,
             // Screen Recording is optional, so it is not asked for here.
             permission_needed: !snap.permissions.accessibility
@@ -284,8 +289,8 @@ impl Tray {
         if shown.model == model {
             return Ok(());
         }
-        if let Some(game) = &model.paused {
-            self.paused.set_text(format!("Paused: {game}"))?;
+        if let Some(line) = &model.paused {
+            self.paused.set_text(line)?;
         }
         if let Some(name) = &model.away {
             self.bring_back
@@ -536,7 +541,7 @@ mod tests {
         model.away = Some("ASUS".into());
         model.permission_needed = true;
         model.update_available = true;
-        model.paused = Some("Example Game".into());
+        model.paused = Some("Paused: Example Game".into());
         let mut all = vec![Paused, Resume, Separator, BringBack, Separator];
         all.extend([Device(0), GameMode, AddDevice, Separator]);
         all.extend([Permission, Update, Separator]);
