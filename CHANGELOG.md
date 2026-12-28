@@ -15,6 +15,15 @@ and go up by `0.0.1` only when a release is approved.
   **Pause until it closes** pauses for that game only. Games from Steam, Epic, Xbox, GOG, EA,
   Ubisoft, Battle.net, Riot, Rockstar, Amazon Games and itch.io are recognised on Windows; Steam,
   Epic, GOG, Battle.net, itch.io and apps categorised as games on macOS.
+- A log file, `inputinsync.log`, beside the settings, records disconnects, input hook reinstalls
+  and input that Windows blocked. It holds no addresses, device names or typed text.
+
+### Fixed
+
+- The pointer is now released within a few seconds when the connection silently dies, for example
+  after sleep or a network change, instead of staying stuck.
+- Windows: InputInSync keeps its input hooks responsive in the background, and installs them again
+  if Windows removes them.
 
 ## [0.1.1] - 2026-12-24
 

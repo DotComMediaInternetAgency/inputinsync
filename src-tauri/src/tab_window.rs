@@ -30,7 +30,7 @@ pub fn show(app: &AppHandle, show: bool) {
             crate::restore_window_logged(&handle, LABEL, "send tab");
         } else if let Some(window) = handle.get_webview_window(LABEL) {
             if let Err(error) = window.hide() {
-                eprintln!("InputInSync: failed to hide the tab picker: {error}");
+                tracing::warn!("failed to hide the tab picker: {error}");
             }
         }
     });

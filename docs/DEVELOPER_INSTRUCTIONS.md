@@ -140,6 +140,11 @@ One global switch (`game_mode`, saved); there are no per-game choices. `paused_g
 - **Notifications** are native (`notify_mac.rs`, `notify_win.rs`) because Tauri's plugin has no desktop buttons. The Windows identifier must match `tauri.conf.json`.
 - Full-screen state is not used: videos and presentations look the same as games.
 
+### Link health and the log
+
+- The open control link sends `HEARTBEAT` every 500 ms (`forward_to_peers`). One left unanswered for 2.5 s, or a send stalled for 3 s, drops the link, releases the pointer and discards what was queued. The controlled side releases input when a controller that sends heartbeats is silent for 8 s. Older peers already answer heartbeats. The 3 s check on a separate connection cannot see a dead control link.
+- `logfile.rs` writes `inputinsync.log` beside the settings, one old file kept past 1 MB. Only messages from InputInSync's own crates are written, without fields. Never log addresses, device names, typed or copied text, or keys.
+
 ## 3. Treat persistence, protocol, and errors as contracts
 
 - Keep wire formats little-endian and update `docs/PROTOCOL.md` in the same change as any opcode or framing change. Add round-trip coverage for new protocol types.

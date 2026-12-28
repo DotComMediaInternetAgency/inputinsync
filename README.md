@@ -96,6 +96,10 @@ Windows clipboard sync uses the native clipboard API without launching shell hel
 
 ---
 
+## If something goes wrong
+
+InputInSync writes `inputinsync.log` beside its settings (`%APPDATA%\InputInSync` on Windows, `~/Library/Application Support/InputInSync` on macOS). It records disconnects and input problems, and holds no addresses, device names or typed text.
+
 ## Documentation Index
 
 - **[`docs/DEVELOPER_INSTRUCTIONS.md`](docs/DEVELOPER_INSTRUCTIONS.md)** — Cross-layer ownership, macOS/Windows parity, UI consistency, lifecycle, and documentation rules.

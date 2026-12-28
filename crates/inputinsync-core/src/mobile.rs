@@ -241,7 +241,7 @@ impl CoreEngine {
         let engine = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             if let Err(error) = command(engine.driver.as_ref()) {
-                eprintln!("InputInSync: app command failed: {error}");
+                tracing::warn!("App command failed: {error}");
             }
         });
     }

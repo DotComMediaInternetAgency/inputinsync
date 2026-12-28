@@ -331,7 +331,7 @@ fn request_permission(kind: String, state: State<'_, AppState>) -> Result<(), St
 fn show_permission_guide(app: &AppHandle) {
     let driver = &app.state::<AppState>().0.driver;
     if let Err(error) = driver.request_permissions("all") {
-        eprintln!("InputInSync: failed to ask for permissions: {error}");
+        tracing::warn!("failed to ask for permissions: {error}");
     }
     position_guide_window(app, &driver.permission_guide_context());
     restore_window_logged(app, "permissions-guide", "tray menu");
@@ -345,7 +345,7 @@ fn ask_for_missing_permission(app: &AppHandle) {
         return;
     }
     if let Err(error) = driver.request_permissions("input_monitoring") {
-        eprintln!("InputInSync: failed to ask for Input Monitoring: {error}");
+        tracing::warn!("failed to ask for Input Monitoring: {error}");
     }
     // The guide covers Accessibility; the hub explains Input Monitoring.
     restore_window_logged(app, "main", "tray menu");
@@ -420,7 +420,7 @@ fn update_dock_visibility(app: &AppHandle) {
             .any(|window| window.is_visible().unwrap_or(false));
         if !any_primary_window_visible {
             if let Err(error) = app.set_dock_visibility(false) {
-                eprintln!("InputInSync: failed to hide Dock icon for background app: {error}");
+                tracing::warn!("failed to hide Dock icon for background app: {error}");
             }
         }
     }
@@ -431,18 +431,18 @@ fn update_dock_visibility(app: &AppHandle) {
 #[cfg(target_os = "macos")]
 fn hide_app_to_menu_bar(app: &AppHandle) {
     if let Err(error) = app.hide() {
-        eprintln!("InputInSync: failed to hide app to menu bar: {error}");
+        tracing::warn!("failed to hide app to menu bar: {error}");
         return;
     }
     #[cfg(target_os = "macos")]
     if let Err(error) = app.set_dock_visibility(false) {
-        eprintln!("InputInSync: failed to hide Dock icon for background app: {error}");
+        tracing::warn!("failed to hide Dock icon for background app: {error}");
     }
 }
 
 fn restore_window_logged(app: &AppHandle, label: &str, source: &str) {
     if let Err(error) = restore_window(app, label) {
-        eprintln!("InputInSync: failed to restore {label} window from {source}: {error}");
+        tracing::warn!("failed to restore {label} window from {source}: {error}");
     }
 }
 
@@ -461,7 +461,7 @@ fn show_pairing_request(app: &AppHandle, pending: bool) {
         return;
     };
     if let Err(error) = window.set_always_on_top(pending) {
-        eprintln!("InputInSync: failed to raise the pairing request: {error}");
+        tracing::warn!("failed to raise the pairing request: {error}");
     }
     if pending {
         let _ = window.request_user_attention(Some(tauri::UserAttentionType::Critical));
@@ -481,7 +481,7 @@ fn open_settings(app: AppHandle) {
 fn close_permission_guide(app: AppHandle) {
     if let Some(win) = app.get_webview_window("permissions-guide") {
         if let Err(error) = win.hide() {
-            eprintln!("InputInSync: failed to hide permission guide: {error}");
+            tracing::warn!("failed to hide permission guide: {error}");
         }
         update_dock_visibility(&app);
     }
@@ -521,6 +521,7 @@ fn dismiss_warning(state: State<'_, AppState>) -> HubSnapshot {
 }
 
 pub fn run() {
+    inputinsync_core::init_log();
     let engine = CoreEngine::new(7444);
     let mobile_engine = Arc::clone(&engine);
     let kvm_engine = Arc::clone(&engine);
@@ -542,8 +543,8 @@ pub fn run() {
                     window.state::<AppState>().0.close_tab_picker();
                 } else {
                     if let Err(error) = window.hide() {
-                        eprintln!(
-                            "InputInSync: failed to hide {} window after close request: {error}",
+                        tracing::warn!(
+                            "failed to hide {} window after close request: {error}",
                             window.label()
                         );
                     }
@@ -557,7 +558,7 @@ pub fn run() {
                     let warp_app = app.handle().clone();
                     poll_engine.set_effect_handler(move |effect| warp::play(&warp_app, effect));
                 }
-                Err(error) => eprintln!("InputInSync: warp effect unavailable: {error}"),
+                Err(error) => tracing::warn!("warp effect unavailable: {error}"),
             }
             match tab_window::create(app.handle()) {
                 Ok(()) => {
@@ -565,7 +566,7 @@ pub fn run() {
                     poll_engine
                         .set_tab_window_handler(move |show| tab_window::show(&tab_app, show));
                 }
-                Err(error) => eprintln!("InputInSync: tab picker unavailable: {error}"),
+                Err(error) => tracing::warn!("tab picker unavailable: {error}"),
             }
             let mobile_addr: SocketAddr = ([0, 0, 0, 0], 7444).into();
             tauri::async_runtime::spawn(async move {

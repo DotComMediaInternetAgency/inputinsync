@@ -369,7 +369,7 @@ pub fn refresh(app: &AppHandle, snap: &HubSnapshot) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Err(error) = handle.state::<Tray>().apply(&handle, model) {
-            eprintln!("InputInSync: failed to update the tray menu: {error}");
+            tracing::warn!("failed to update the tray menu: {error}");
         }
     });
 }
@@ -437,7 +437,7 @@ fn on_click(app: &AppHandle, id: &str) {
         "copy_link" => {
             let url = engine.snapshot().share_url;
             if let Err(error) = engine.driver.set_clipboard_text(&url) {
-                eprintln!("InputInSync: failed to copy the share link: {error}");
+                tracing::warn!("failed to copy the share link: {error}");
             }
         }
         "rotate_token" => {
@@ -465,7 +465,7 @@ fn open_hub(app: &AppHandle, action: Option<&str>) {
         return;
     };
     if let Err(error) = window.eval(format!("window.__hub && window.__hub('{action}')")) {
-        eprintln!("InputInSync: failed to open {action} from the tray menu: {error}");
+        tracing::warn!("failed to open {action} from the tray menu: {error}");
     }
 }
 

@@ -1,8 +1,9 @@
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use inputinsync_protocol::{ActiveAppInfo, AppHandoffRequest, HandoffStatus, ScreenRegion};
 use windows_sys::Win32::Foundation::{
@@ -26,8 +27,11 @@ use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, CREATE_NO_WINDOW,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcess, ProcessPowerThrottling,
+    QueryFullProcessImageNameW, SetProcessInformation, SetThreadPriority, CREATE_NO_WINDOW,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
@@ -41,15 +45,16 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, EnumWindows, GetCursorPos, GetForegroundWindow,
     GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW,
-    ShowWindow, UnhookWindowsHookEx, ASFW_ANY, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    IsIconic, IsWindowVisible, PostThreadMessageW, SetForegroundWindow, SetTimer,
+    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, ASFW_ANY, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
+use crate::hook_watch::HookWatch;
 use crate::{
     encode_jpeg, games, notify_win, Game, GameChoiceHandler, GameNotice, HandoffOutcome,
     KvmHookCallback, KvmHookEvent, PermissionGuideContext, PermissionsStatus, PlatformDriver,
@@ -61,6 +66,10 @@ static WIN_HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 static WIN_CURSOR_LOCKED: AtomicBool = AtomicBool::new(false);
 /// Both hooks are removed while this is set.
 static WIN_HOOKS_PAUSED: AtomicBool = AtomicBool::new(false);
+/// Mouse events the hook has been handed, to notice when Windows drops it.
+static WIN_MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
+/// Set while Windows refuses injected input, so it is logged once.
+static WIN_INPUT_BLOCKED: AtomicBool = AtomicBool::new(false);
 /// The thread that owns the hooks, or zero.
 static WIN_HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
@@ -382,6 +391,33 @@ fn grab_primary_screen(max_width: u16, region: ScreenRegion) -> Option<(u16, u16
     }
 }
 
+/// Windows drops input aimed at an elevated window or the secure desktop.
+fn note_injection(sent: u32) {
+    let blocked = sent == 0;
+    if WIN_INPUT_BLOCKED.swap(blocked, Ordering::Relaxed) != blocked && blocked {
+        tracing::warn!("Windows blocked injected input; an administrator window may be in front");
+    }
+}
+
+/// Keeps the hooks answering quickly while InputInSync is in the background:
+/// Windows removes a low-level hook that is too slow.
+unsafe fn stay_responsive() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        // Zero turns both kinds of throttling off.
+        StateMask: 0,
+    };
+    SetProcessInformation(
+        GetCurrentProcess(),
+        ProcessPowerThrottling,
+        (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+        std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+    );
+}
+
 fn send_mouse(dx: i32, dy: i32, data: u32, flags: u32) {
     let input = INPUT {
         r#type: INPUT_MOUSE,
@@ -397,7 +433,7 @@ fn send_mouse(dx: i32, dy: i32, data: u32, flags: u32) {
         },
     };
     unsafe {
-        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        note_injection(SendInput(1, &input, std::mem::size_of::<INPUT>() as i32));
     }
 }
 
@@ -415,7 +451,7 @@ fn send_key(vk: u16, scan: u16, flags: u32) {
         },
     };
     unsafe {
-        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        note_injection(SendInput(1, &input, std::mem::size_of::<INPUT>() as i32));
     }
 }
 
@@ -490,6 +526,7 @@ fn vk_to_hid(vk: u32) -> Option<u16> {
 
 unsafe extern "system" fn win_mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
+        WIN_MOUSE_EVENTS.fetch_add(1, Ordering::Relaxed);
         if let Some(cb) = WIN_HOOK_CB.get() {
             let info = &*(lparam as *const MSLLHOOKSTRUCT);
             if info.dwExtraInfo != INPUT_MARK {
@@ -1047,15 +1084,34 @@ impl PlatformDriver for WindowsDriver {
             let mut hooks = (!WIN_HOOKS_PAUSED.load(Ordering::SeqCst)).then(install);
             let ok = hooks.is_none_or(|(mouse, keys)| !mouse.is_null() && !keys.is_null());
             let _ = ready.send(ok);
+            stay_responsive();
+            // Windows removes a slow hook without saying so, so check on it.
+            SetTimer(std::ptr::null_mut(), 0, 1000, None);
+            let mut watch = HookWatch::new();
             let mut msg: MSG = std::mem::zeroed();
             while ok && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                if msg.message == WM_APP {
+                if msg.message == WM_TIMER {
+                    let point = cursor_point();
+                    let lost = watch.lost(
+                        (point.x, point.y),
+                        WIN_MOUSE_EVENTS.load(Ordering::Relaxed),
+                        Instant::now(),
+                    );
+                    if let Some(installed) = hooks.filter(|_| lost) {
+                        tracing::warn!("Installing the input hooks again");
+                        remove(installed);
+                        hooks = Some(install());
+                    }
+                } else if msg.message == WM_APP {
                     match (WIN_HOOKS_PAUSED.load(Ordering::SeqCst), hooks) {
                         (true, Some(installed)) => {
                             remove(installed);
                             hooks = None;
                         }
-                        (false, None) => hooks = Some(install()),
+                        (false, None) => {
+                            hooks = Some(install());
+                            watch = HookWatch::new();
+                        }
                         _ => {}
                     }
                 }

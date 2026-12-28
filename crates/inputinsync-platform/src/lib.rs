@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod games;
+#[cfg(any(target_os = "windows", test))]
+mod hook_watch;
 #[cfg(target_os = "macos")]
 mod login_mac;
 #[cfg(target_os = "macos")]

@@ -44,7 +44,7 @@ pub fn play(app: &AppHandle, effect: WarpEffect) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Err(error) = show(&handle, effect) {
-            eprintln!("InputInSync: failed to show the warp effect: {error}");
+            tracing::warn!("failed to show the warp effect: {error}");
         }
     });
 }

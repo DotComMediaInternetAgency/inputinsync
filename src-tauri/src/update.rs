@@ -127,7 +127,7 @@ pub async fn check(app: AppHandle, manual: bool) {
         }
         Ok(None) => updates.set(if manual { Stage::UpToDate } else { Stage::Idle }, None),
         Err(error) => {
-            eprintln!("InputInSync: update check failed: {error}");
+            tracing::warn!("update check failed: {error}");
             if manual {
                 updates.set(Stage::Failed, Some(format!("Could not check: {error}")));
             } else {
@@ -152,7 +152,7 @@ async fn download(app: AppHandle) {
     let bytes = match update.download(|_, _| {}, || {}).await {
         Ok(bytes) => bytes,
         Err(error) => {
-            eprintln!("InputInSync: update download failed: {error}");
+            tracing::warn!("update download failed: {error}");
             updates.set(Stage::Failed, Some(format!("Could not download: {error}")));
             return;
         }
@@ -160,7 +160,7 @@ async fn download(app: AppHandle) {
     let keep = if cfg!(target_os = "macos") {
         wait_until_idle(&app).await;
         if let Err(error) = update.install(&bytes) {
-            eprintln!("InputInSync: update install failed: {error}");
+            tracing::warn!("update install failed: {error}");
             updates.set(Stage::Failed, Some(format!("Could not install: {error}")));
             return;
         }

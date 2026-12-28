@@ -86,6 +86,10 @@ This document covers all Windows-specific APIs, permissions, and behaviors for *
 
 - Use **Context7** (`antigravity-plugins-partners/plugin/context7`) for up-to-date `windows-rs`, GDI, UI Automation (`IUIAutomation`), and `tauri` crate documentation during driver implementation.
 
+## Keeping the input hooks
+
+Windows removes a low-level hook that answers too slowly, without saying so. The hook thread runs at raised priority with power throttling off, and checks once a second (`hook_watch.rs`): if the pointer moved twice unseen, or the check comes after a long stall such as sleep, it installs both hooks again. Injected input that Windows refuses (an elevated window or the secure desktop) is logged.
+
 ## Game mode
 
 While paused, the hook thread unhooks both low-level hooks and hooks them again afterwards. A game is a program with a visible window inside an installed game's folder. Folders come from Steam and Epic's files, `XboxGames`, the GOG, Ubisoft and Rockstar registry keys, the Uninstall entries of game publishers, and the default EA, Amazon Games and itch.io folders. Toasts use the app identifier that the installer's shortcut carries.

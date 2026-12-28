@@ -2,7 +2,7 @@
 //! (mouse buttons, double-clicks, key combos), 6-digit pairing, clipboard sync,
 //! LAN/Tailscale discovery, and embedded Mobile Web Controller.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,6 +33,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Semaphore};
 
+mod logfile;
+pub use logfile::init as init_log;
 mod auth;
 mod game;
 mod kvm;
@@ -1257,7 +1259,7 @@ impl CoreEngine {
     fn finish_login_change(&self, result: Result<(), PlatformError>, wanted: bool) -> LoginItem {
         let error = result.err().map(|e| e.to_string());
         if let Some(error) = &error {
-            eprintln!("InputInSync: launch at login: {error}");
+            tracing::warn!("Launch at login: {error}");
         }
         let failed = error.is_some();
         *self.login_error.lock().unwrap() = error;
@@ -2434,15 +2436,29 @@ async fn handle_peer_connection(eng: Arc<CoreEngine>, stream: TcpStream, remote_
     let mut last_shot = 0;
     let mut challenge: Option<auth::Nonce> = None;
     let mut session_key: Option<String> = None;
+    // Set once the other side sends heartbeats here, after which silence means it is gone.
+    let mut beating = false;
     loop {
         let max_len = if session_key.is_some() {
             16 * 1024 * 1024
         } else {
             64 * 1024
         };
-        let Ok(msg) = auth::read_frame(&mut reader, max_len).await else {
+        let read = auth::read_frame(&mut reader, max_len);
+        let read = if beating {
+            tokio::time::timeout(CONTROLLER_SILENCE, read)
+                .await
+                .unwrap_or_else(|_| {
+                    tracing::warn!("The controlling device went silent; releasing its input");
+                    Err("silent".into())
+                })
+        } else {
+            read.await
+        };
+        let Ok(msg) = read else {
             break;
         };
+        beating |= session_key.is_some() && matches!(msg, WireMessage::Heartbeat { .. });
         let reply = match msg {
             WireMessage::PairHello(hello) if hello.request_approval => {
                 Some(await_approval(&eng, reader.as_ref(), &remote_ip, hello).await)
@@ -2654,11 +2670,48 @@ fn dispatch_peer_message(
     None
 }
 
+/// How often an open control link is asked whether it is alive.
+const LINK_BEAT: Duration = Duration::from_millis(500);
+/// A link that leaves a heartbeat unanswered this long is dead.
+const LINK_SILENCE: Duration = Duration::from_millis(2500);
+/// A send that stalls this long means the same.
+const LINK_WRITE: Duration = Duration::from_secs(3);
+/// How long the controlled side waits for a controller that sends heartbeats.
+const CONTROLLER_SILENCE: Duration = Duration::from_secs(8);
+
 /// An open connection used to control one peer.
 struct Outbound {
     target: (String, String),
     writer: OwnedWriteHalf,
+    /// When the peer last sent anything.
+    heard: Arc<Mutex<Instant>>,
+    /// When the oldest heartbeat still unanswered was sent.
+    asked: Option<Instant>,
     reader: tokio::task::JoinHandle<()>,
+}
+
+impl Outbound {
+    /// Sends one message, giving up on a stalled connection.
+    async fn send(&mut self, msg: &WireMessage) -> bool {
+        matches!(
+            tokio::time::timeout(LINK_WRITE, auth::write_frame(&mut self.writer, msg)).await,
+            Ok(Ok(()))
+        )
+    }
+
+    /// Asks the peer to answer; `false` once the link is dead.
+    async fn beat(&mut self) -> bool {
+        let heard = *self.heard.lock().unwrap();
+        if self.asked.is_some_and(|asked| heard >= asked) {
+            self.asked = None;
+        }
+        if self.asked.is_some_and(|a| a.elapsed() > LINK_SILENCE) || self.reader.is_finished() {
+            return false;
+        }
+        self.asked.get_or_insert_with(Instant::now);
+        let ts_ms = now_epoch_ms();
+        self.send(&WireMessage::Heartbeat { ts_ms }).await
+    }
 }
 
 impl Drop for Outbound {
@@ -2677,8 +2730,11 @@ async fn open_outbound(
     let (mut read, writer) = stream.into_split();
     let eng = Arc::clone(eng);
     let id = peer_id.to_string();
+    let heard = Arc::new(Mutex::new(Instant::now()));
+    let last_heard = Arc::clone(&heard);
     let reader = tokio::spawn(async move {
         while let Ok(msg) = auth::read_frame(&mut read, 64 * 1024).await {
+            *last_heard.lock().unwrap() = Instant::now();
             match msg {
                 WireMessage::EdgeLeave { seq, pos_norm } => {
                     eng.with_kvm(|kvm, ctx| kvm.on_return(&id, seq, pos_norm, ctx));
@@ -2701,6 +2757,8 @@ async fn open_outbound(
     Ok(Outbound {
         target,
         writer,
+        heard,
+        asked: None,
         reader,
     })
 }
@@ -2711,40 +2769,75 @@ async fn forward_to_peers(
     mut rx: mpsc::UnboundedReceiver<(String, WireMessage)>,
 ) {
     let mut links: HashMap<String, Outbound> = HashMap::new();
-    while let Some((peer_id, msg)) = rx.recv().await {
-        let target = {
-            let s = eng.state.read().unwrap();
-            s.peers
-                .iter()
-                .find(|p| p.id == peer_id && p.connected)
-                .and_then(|p| Some((p.address.clone(), eng.peer_key(&p.id)?)))
+    // Messages kept while a dead link's backlog was thrown away.
+    let mut kept = VecDeque::new();
+    let mut tick = tokio::time::interval(LINK_BEAT);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let next = match kept.pop_front() {
+            Some(next) => Some(next),
+            None => tokio::select! {
+                next = rx.recv() => match next {
+                    Some(next) => Some(next),
+                    None => break,
+                },
+                _ = tick.tick() => None,
+            },
         };
-        let Some(target) = target else {
-            links.remove(&peer_id);
-            eng.abandon(&peer_id);
-            continue;
-        };
-        let stale = links
-            .get(&peer_id)
-            .is_none_or(|l| l.target != target || l.reader.is_finished());
-        if stale {
-            links.remove(&peer_id);
-            match open_outbound(&eng, &peer_id, target).await {
-                Ok(link) => {
-                    links.insert(peer_id.clone(), link);
+        let mut dead = Vec::new();
+        if let Some((peer_id, msg)) = next {
+            let target = {
+                let s = eng.state.read().unwrap();
+                s.peers
+                    .iter()
+                    .find(|p| p.id == peer_id && p.connected)
+                    .and_then(|p| Some((p.address.clone(), eng.peer_key(&p.id)?)))
+            };
+            let Some(target) = target else {
+                links.remove(&peer_id);
+                eng.abandon(&peer_id);
+                continue;
+            };
+            let stale = links
+                .get(&peer_id)
+                .is_none_or(|l| l.target != target || l.reader.is_finished());
+            if stale {
+                links.remove(&peer_id);
+                match open_outbound(&eng, &peer_id, target).await {
+                    Ok(link) => {
+                        links.insert(peer_id.clone(), link);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Could not reach the other device: {e}");
+                        eng.abandon(&peer_id);
+                        eng.fail(format!("Could not reach the other device: {e}"));
+                        continue;
+                    }
                 }
-                Err(e) => {
-                    eng.abandon(&peer_id);
-                    eng.fail(format!("Could not reach the other device: {e}"));
-                    continue;
+            }
+            if let Some(link) = links.get_mut(&peer_id) {
+                if !link.send(&msg).await {
+                    dead.push(peer_id);
+                }
+            }
+        } else {
+            for (peer_id, link) in &mut links {
+                if !link.beat().await {
+                    dead.push(peer_id.clone());
                 }
             }
         }
-        if let Some(link) = links.get_mut(&peer_id) {
-            if auth::write_frame(&mut link.writer, &msg).await.is_err() {
-                links.remove(&peer_id);
-                eng.abandon(&peer_id);
+        for peer_id in dead {
+            tracing::warn!("The control link stopped answering; releasing the pointer");
+            links.remove(&peer_id);
+            eng.abandon(&peer_id);
+            // Old movements and keys must not arrive on the next connection.
+            while let Ok(queued) = rx.try_recv() {
+                if queued.0 != peer_id {
+                    kept.push_back(queued);
+                }
             }
+            kept.retain(|(id, _)| *id != peer_id);
         }
     }
 }
@@ -3632,5 +3725,50 @@ mod tests {
         assert!(updated.shared_control, "shared control is on by default");
         assert!(!updated.warp_sound);
         assert!(!engine.snapshot().warp_sound);
+    }
+
+    #[tokio::test]
+    async fn a_control_link_that_stops_answering_is_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let key = "test-key";
+        // Proves itself, then reads everything and never answers.
+        let silent = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            auth::read_frame(&mut stream, 64).await.unwrap();
+            let nonce = auth::random_bytes();
+            let challenge = WireMessage::AuthChallenge { nonce };
+            auth::write_frame(&mut stream, &challenge).await.unwrap();
+            let proof = auth::read_frame(&mut stream, 128).await.unwrap();
+            let WireMessage::AuthProof { nonce: theirs, .. } = proof else {
+                panic!("expected a proof");
+            };
+            let result = WireMessage::AuthResult {
+                accepted: true,
+                mac: auth::server_proof(key, &nonce, &theirs),
+            };
+            auth::write_frame(&mut stream, &result).await.unwrap();
+            while auth::read_frame(&mut stream, 1024).await.is_ok() {}
+        });
+        let engine = CoreEngine::new(7444);
+        engine.upsert_discovered_peer(addr, "Host".into(), "windows".into(), "1x1".into());
+        let id = {
+            let mut s = engine.state.write().unwrap();
+            let peer = &mut s.peers[0];
+            peer.connected = true;
+            peer.id.clone()
+        };
+        engine
+            .peer_keys
+            .write()
+            .unwrap()
+            .insert(id.clone(), key.into());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(forward_to_peers(Arc::clone(&engine), rx));
+        tx.send((id, WireMessage::ReleaseAll)).unwrap();
+        tokio::time::timeout(Duration::from_secs(8), silent)
+            .await
+            .expect("the link was kept")
+            .unwrap();
     }
 }
