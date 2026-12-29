@@ -3,20 +3,27 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$processes = Get-Process -Name "inputinsync" -ErrorAction SilentlyContinue
-if ($processes) {
-    $processes | Stop-Process -Force
-    foreach ($process in $processes) {
-        Wait-Process -Id $process.Id -Timeout 10 -ErrorAction SilentlyContinue
-    }
-}
-
 if (-not $Installer) {
     $newest = Get-ChildItem "target\release\bundle\nsis\*-setup.exe" | Sort-Object LastWriteTime | Select-Object -Last 1
     if (-not $newest) { throw "No installer found under target\release\bundle\nsis." }
     $Installer = $newest.FullName
 }
 $installerPath = (Resolve-Path -LiteralPath $Installer).Path
+function Get-App { Get-Process -Name "inputinsync" -ErrorAction SilentlyContinue }
+function Wait-AppExit { Get-App | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue }
+
+# Stop a running app first, so that its files can be replaced.
+if (Get-App) {
+    Get-App | Stop-Process -Force -ErrorAction SilentlyContinue
+    Wait-AppExit
+    if (Get-App) {
+        # It runs as administrator, which takes elevation to stop.
+        Start-Process -FilePath "taskkill.exe" -ArgumentList "/F", "/IM", "inputinsync.exe" -Verb RunAs -Wait
+        Wait-AppExit
+    }
+    if (Get-App) { throw "InputInSync is still running. Quit it and run this again." }
+}
+
 $oldUninstaller = Join-Path $env:LOCALAPPDATA "InputInSync\uninstall.exe"
 if (Test-Path -LiteralPath $oldUninstaller) {
     $uninstall = Start-Process -FilePath $oldUninstaller -ArgumentList "/S" -Wait -PassThru

@@ -36,7 +36,7 @@ Build, package, install, launch, release, and runtime work is externally managed
 
 Run applicable static checks after source edits when permitted by the active task. `npm run verify:prebuild` includes type checks, Rust formatting and linting, and tests; run tests or that full gate only when the user asks to test or verify implementation. For documentation-only edits, use available documentation/link checks; do not run the application gate solely for prose changes. Report exactly which checks ran and any that remain unverified.
 
-The repository-owned workflows are `scripts/install-macos.sh` and `scripts/install-windows.ps1`. They stop running instances, replace and verify the installation, then launch the installed app. The canonical macOS destination is `/Applications/InputInSync.app`; Windows NSIS is per-machine under Program Files. These workflow facts do not grant authorization to execute them.
+The repository-owned workflows are `scripts/install-macos.sh` and `scripts/install-windows.ps1`. They work for a first install and an upgrade alike: stop running instances, including one running as administrator on Windows, stop with an error if one survives, replace and verify the installation, then launch the installed app. The canonical macOS destination is `/Applications/InputInSync.app`; Windows NSIS is per-machine under Program Files. These workflow facts do not grant authorization to execute them.
 
 ---
 
