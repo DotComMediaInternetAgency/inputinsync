@@ -103,6 +103,8 @@ pub(crate) struct Ctx<'a> {
     pub cursor: (i32, i32),
     /// Whether this device's own input may join in while it is controlled.
     pub shared_control: bool,
+    /// The modifier bit that copy and paste use here: Cmd on macOS, else Ctrl.
+    pub command: u8,
 }
 
 #[derive(Debug)]
@@ -324,6 +326,17 @@ pub(crate) fn windows_keys(from_os: &str, to_os: &str) -> Option<(u16, u16)> {
 /// The longest press of a modifier that still counts as a tap.
 const TAP_TIME: Duration = Duration::from_millis(500);
 const V_HID: u16 = 0x19;
+
+/// A, C, V, X and Z, pressed with copy and paste's modifier: select all, copy,
+/// paste, cut and undo, or redo with Shift. They act on what is being edited.
+fn is_editing_shortcut(hid: u16, modifiers: u8, command: u8) -> bool {
+    const Z: u16 = 0x1D;
+    match hid {
+        0x04 | 0x06 | V_HID | 0x1B => modifiers == command,
+        Z => modifiers & !2 == command,
+        _ => false,
+    }
+}
 
 /// The modifiers that can be mapped: Ctrl, Alt and Cmd/Win on both sides.
 const MAPPABLE: [u16; 6] = [0xE0, 0xE2, 0xE3, 0xE4, 0xE6, 0xE7];
@@ -993,6 +1006,14 @@ impl Kvm {
                 .remote
                 .as_ref()
                 .is_some_and(|r| r.options.shortcuts_here);
+            // Editing goes where the typing goes, even so.
+            if here && is_editing_shortcut(hid, modifiers, ctx.command) {
+                if self.eat_keys.insert(hid) {
+                    self.tallies.push(Tally::Key);
+                }
+                self.edit_there(hid, modifiers, out);
+                return true;
+            }
             if here && modifiers & !2 != 0 {
                 if self.eat_keys.insert(hid) {
                     self.lift_modifiers(out);
@@ -1142,10 +1163,15 @@ impl Kvm {
 
     /// Presses and releases until the other device holds exactly `wanted`.
     fn hold_there(&self, wanted: &[u16], out: &mut Vec<Action>) {
+        self.change_held(self.modifiers_there(), wanted, out);
+    }
+
+    /// Presses and releases until the other device, holding `held`, holds
+    /// exactly `wanted`.
+    fn change_held(&self, mut held: Vec<u16>, wanted: &[u16], out: &mut Vec<Action>) {
         let Some(remote) = &self.remote else {
             return;
         };
-        let mut held = self.modifiers_there();
         let mask = |held: &[u16]| {
             held.iter()
                 .filter_map(|&hid| modifier_bit(hid))
@@ -1172,6 +1198,37 @@ impl Kvm {
                 out.push(Action::ToTarget(remote.peer_id.clone(), msg));
             }
         }
+    }
+
+    /// Presses and releases an editing shortcut on the other device, with the
+    /// automatic swap and not the maps, so that copy stays copy.
+    fn edit_there(&self, hid_usage: u16, modifiers: u8, out: &mut Vec<Action>) {
+        let Some(remote) = &self.remote else {
+            return;
+        };
+        let before = self.modifiers_there();
+        let wanted: Vec<u16> = (0xE0..=0xE3)
+            .filter_map(|left| {
+                let bit = modifier_bit(left).filter(|bit| modifiers & bit != 0)?;
+                // Either side will do, if one is held there already.
+                let held = before.iter().find(|&&h| modifier_bit(h) == Some(bit));
+                Some(held.copied().unwrap_or(left))
+            })
+            .collect();
+        self.change_held(before.clone(), &wanted, out);
+        for msg in [
+            WireMessage::KeyDown {
+                hid_usage,
+                modifiers,
+            },
+            WireMessage::KeyUp {
+                hid_usage,
+                modifiers,
+            },
+        ] {
+            out.push(Action::ToTarget(remote.peer_id.clone(), msg));
+        }
+        self.change_held(wanted, &before, out);
     }
 
     /// Sends a key with the overlaid modifiers.
@@ -1619,6 +1676,7 @@ mod tests {
             window_ms: 320,
             cursor: (960, 540),
             shared_control: true,
+            command: 8,
         }
     }
 
@@ -2239,18 +2297,93 @@ mod tests {
         });
         let now = Instant::now();
         press(&mut kvm, &peers, &[(0xE3, 8, true)], now);
-        let actions = press(&mut kvm, &peers, &[(0x06, 8, true)], now);
-        assert!(actions.contains(&Action::Replay(combo(0x06, 8))));
+        // Cmd + S, which is not an editing shortcut.
+        let actions = press(&mut kvm, &peers, &[(0x16, 8, true)], now);
+        assert!(actions.contains(&Action::Replay(combo(0x16, 8))));
         // Only the held modifier changes there, ending up released: the key
         // never arrives.
         let modifiers = there(&actions);
         assert!(modifiers.iter().all(|&(hid, _)| hid == 0xE0));
         assert_eq!(modifiers.last(), Some(&(0xE0, false)));
-        let released = press(&mut kvm, &peers, &[(0x06, 8, false), (0xE3, 0, false)], now);
+        let released = press(&mut kvm, &peers, &[(0x16, 8, false), (0xE3, 0, false)], now);
         assert!(sent(&released).is_empty());
         // Typing still goes across, capitals included.
         let typed = press(&mut kvm, &peers, &[(0xE1, 2, true), (0x04, 2, true)], now);
         assert_eq!(there(&typed), vec![(0xE1, true), (0x04, true)]);
+    }
+
+    #[test]
+    fn editing_shortcuts_go_across_while_the_others_stay() {
+        let (mut kvm, peers) = controlling(KeyboardOptions {
+            shortcuts_here: true,
+            ..KeyboardOptions::default()
+        });
+        let now = Instant::now();
+        press(&mut kvm, &peers, &[(0xE3, 8, true)], now);
+        // Command is already held there as Ctrl, so only the key is sent.
+        for hid in [0x04, 0x06, 0x19, 0x1B, 0x1D] {
+            let down = press(&mut kvm, &peers, &[(hid, 8, true)], now);
+            assert_eq!(there(&down), vec![(hid, true), (hid, false)]);
+            assert!(sent(&press(&mut kvm, &peers, &[(hid, 8, false)], now)).is_empty());
+        }
+        let released = press(&mut kvm, &peers, &[(0xE3, 0, false)], now);
+        assert_eq!(there(&released), vec![(0xE0, false)]);
+    }
+
+    #[test]
+    fn redo_and_paste_after_a_shortcut_that_stayed() {
+        let (mut kvm, peers) = controlling(KeyboardOptions {
+            shortcuts_here: true,
+            ..KeyboardOptions::default()
+        });
+        let now = Instant::now();
+        let redo = [(0xE3, 8, true), (0xE1, 10, true)];
+        press(&mut kvm, &peers, &redo, now);
+        let actions = press(&mut kvm, &peers, &[(0x1D, 10, true)], now);
+        assert_eq!(there(&actions), vec![(0x1D, true), (0x1D, false)]);
+        press(
+            &mut kvm,
+            &peers,
+            &[(0x1D, 10, false), (0xE1, 8, false)],
+            now,
+        );
+        // Cmd + S stays and releases Command there; Cmd + V still arrives
+        // with it, and leaves nothing held.
+        press(&mut kvm, &peers, &[(0x16, 8, true), (0x16, 8, false)], now);
+        let actions = press(&mut kvm, &peers, &[(0x19, 8, true)], now);
+        assert_eq!(
+            there(&actions),
+            vec![(0xE0, true), (0x19, true), (0x19, false), (0xE0, false)]
+        );
+        let released = press(&mut kvm, &peers, &[(0x19, 8, false), (0xE3, 0, false)], now);
+        assert!(sent(&released).is_empty());
+    }
+
+    #[test]
+    fn copy_ignores_a_map_that_moves_command() {
+        let (mut kvm, mut peers) = controlling(KeyboardOptions {
+            shortcuts_here: true,
+            ..KeyboardOptions::default()
+        });
+        // Command pressed here is the Windows key there.
+        kvm.toggle(None, &ctx(&peers));
+        peers[0].keys = BTreeMap::from([(0xE3, 0xE0)]);
+        kvm.toggle(None, &ctx(&peers));
+        let now = Instant::now();
+        press(&mut kvm, &peers, &[(0xE3, 8, true)], now);
+        let actions = press(&mut kvm, &peers, &[(0x06, 8, true)], now);
+        // Ctrl goes down before the Windows key comes up, so no menu opens.
+        assert_eq!(
+            there(&actions),
+            vec![
+                (0xE0, true),
+                (0xE3, false),
+                (0x06, true),
+                (0x06, false),
+                (0xE3, true),
+                (0xE0, false),
+            ]
+        );
     }
 
     fn combo(hid_usage: u16, modifiers: u8) -> Combo {

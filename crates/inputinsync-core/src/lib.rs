@@ -1671,6 +1671,12 @@ impl CoreEngine {
         } else {
             [primary, secondary, tab, text]
         };
+        // Cmd on macOS, else Ctrl.
+        let command = if self.driver.host_os() == "macos" {
+            8
+        } else {
+            1
+        };
         let screens = self.screens.read().unwrap().clone();
         let ctx = Ctx {
             screens: &screens,
@@ -1682,6 +1688,7 @@ impl CoreEngine {
             window_ms,
             cursor: self.driver.cursor_position(),
             shared_control,
+            command,
         };
         let natural = self.driver.natural_scrolling();
         let result = {

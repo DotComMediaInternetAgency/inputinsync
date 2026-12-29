@@ -20,6 +20,8 @@ and go up by `0.0.1` only when a release is approved.
 
 ### Fixed
 
+- Copy, cut, paste, select all, undo and redo reach the controlled computer when shortcuts are set
+  to run on the computer you type on.
 - The pointer is now released within a few seconds when the connection silently dies, for example
   after sleep or a network change, instead of staying stuck.
 - Windows: InputInSync keeps its input hooks responsive in the background, and installs them again

@@ -155,6 +155,8 @@ function PeerKeys({
     </button>
   );
   const example = mac ? "⌘C" : "Ctrl+C";
+  // Copy, cut, paste, select all, undo and redo follow the typing.
+  const editing = mac ? "⌘C, X, V, A, Z and ⇧⌘Z" : "Ctrl+C, X, V, A, Z and Ctrl+Shift+Z";
 
   const heldRow = (key: number, label: string, targets: number[], sides: number[]) => (
     <label key={key} className={rowClass}>
@@ -240,7 +242,7 @@ function PeerKeys({
         </div>
         <p className="text-body-sm text-dark-outline">
           {shortcutsHere
-            ? `${example} and other shortcuts run on ${deviceName}, not on ${peer.name}. Typing still goes to ${peer.name}${
+            ? `Shortcuts run on ${deviceName}, not on ${peer.name}, except ${editing}. Those, and your typing, go to ${peer.name}${
                 mac ? ", and so does what your Mac apps type or paste" : ""
               }.`
             : `${example} and other shortcuts run on ${peer.name}.`}

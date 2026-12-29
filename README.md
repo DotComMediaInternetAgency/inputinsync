@@ -86,7 +86,7 @@ Every row can then be changed:
 - **Modifier keys:** what each modifier sends when held and, on a Mac controlling Windows, when tapped on its own. Left and right can be set separately.
 - **Which computer runs your shortcuts?** Choose, once per controlled computer, between the one you type on and the one being controlled. Both are shown by name. There is nothing to add.
   - **Being controlled** (default): every shortcut is sent there.
-  - **You type here:** every shortcut with Control, Option or Command (Ctrl, Alt or Windows) runs where you type, copy and paste included, so your own shortcut apps and screenshots keep working. Typing still goes across, and on a Mac so does what your apps type or paste. Pasting needs Clipboard Sync.
+  - **You type here:** shortcuts with Control, Option or Command (Ctrl, Alt or Windows) run where you type, so your own shortcut apps and screenshots keep working. Copy, cut, paste, select all, undo and redo (⌘C, X, V, A, Z and ⇧⌘Z on a Mac, the Ctrl equivalents on Windows) still go to the controlled computer. Typing goes across too, and on a Mac so does what your apps type or paste. Pasting needs Clipboard Sync.
 
 Windows does not let other programs press Ctrl+Alt+Del or Win+L.
 

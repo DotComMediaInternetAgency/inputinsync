@@ -112,9 +112,10 @@ Everything under **Settings → Keys** is stored per peer on the **controlling**
 
 Rules:
 
-- **Order:** emergency return, then translated `shortcuts`, then InputInSync's own tab, text and switch shortcuts, then `shortcuts_here`, then the modifier map.
+- **Order:** emergency return, then translated `shortcuts`, then InputInSync's own tab, text and switch shortcuts, then editing shortcuts, then `shortcuts_here`, then the modifier map.
 - **Where shortcuts work** is this one switch per peer. Name both computers and their roles in the UI; "this computer" alone was unclear. Do not add per-shortcut lists: users keep their shortcuts in other apps, and macOS cannot report which ones those apps registered.
 - **`shortcuts_here`:** a key pressed with Ctrl, Alt or Cmd/Win (not Shift alone) releases the peer's modifiers and is replayed on this computer with `inject_key`, because the OS never saw the swallowed modifiers. Translated shortcuts are off. A held key does not repeat.
+- **Editing shortcuts:** with `shortcuts_here` on, A, C, V, X and Z with exactly Cmd (macOS) or Ctrl (Windows), and Shift with Z, still go to the peer (`is_editing_shortcut`): on the typing computer they have nothing to act on. Each press is a complete tap with the automatic swap, not the maps, and the peer's modifiers are then put back. The list is fixed; do not make it editable.
 - **Matching** uses the physical keys and exactly those modifiers, on either side.
 - **Wire keys:** the peer swaps Ctrl and Cmd/Win on arrival, so send the value that swaps back into the wanted key (`wire_keys`, `sent_as`).
 - **Map stability:** maps are copied when control crosses over, so presses and releases always match. Two keys mapped to one stay down until both are up.
