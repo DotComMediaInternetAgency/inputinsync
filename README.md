@@ -35,6 +35,7 @@ Devices pair with your approval and authenticate every connection, but **traffic
 | **Send a Tab to Any Paired Device** | Press Ctrl + Option/Alt + T, pick a device (over LAN or Tailscale) and your front browser tab opens there, with the wind effect. The shortcut, default device, effect, sound and receiving rules are in Settings. |
 | **Send Text** | Ctrl + Option/Alt + X opens a box with your clipboard text; send it to a paired device, which shows it with a Copy button. |
 | **Share-Only Devices** | Pair a device for tabs and text only, for example over Tailscale, while your keyboard and mouse stay with your local computer. It can never control yours. |
+| **Android App** | A native remote: approve the phone once and it reconnects by itself over your network or Tailscale. Trackpad, live screen, app switching, keyboard, clipboard and link sharing. Manage phones under **Settings → Phone**. See [`docs/ANDROID.md`](docs/ANDROID.md). |
 | **Shareable Link + QR Code** | Generate an instant local or Tailscale URL + QR code on either machine. Scan with any phone or tablet to control the machine in a mobile browser—no viewer app required. |
 | **Mobile: Trackpad-Only Mode** | Ultra-low-latency multi-touch trackpad (tap, two-finger scroll, hold-and-slide drag, soft keyboard, OS-aware modifier bar `⌘ ⌃ ⌥ ⇧` / `Ctrl Win Alt`) without video streaming overhead. |
 | **Mobile: Live Screen Mirroring** | View changed JPEG frames over the authenticated WebSocket while controlling the host or its active KVM peer. macOS uses ScreenCaptureKit; Windows uses GDI. Zoomed views request only the visible screen region. |
@@ -102,6 +103,7 @@ InputInSync writes `inputinsync.log` beside its settings (`%APPDATA%\InputInSync
 
 ## Documentation Index
 
+- **[`docs/ANDROID.md`](docs/ANDROID.md)** — Android app: connecting, structure, and how it follows Google's guidelines.
 - **[`docs/DEVELOPER_INSTRUCTIONS.md`](docs/DEVELOPER_INSTRUCTIONS.md)** — Cross-layer ownership, macOS/Windows parity, UI consistency, lifecycle, and documentation rules.
 - **[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)** — Project layout, contributor verification rules, local-only verification, and externally managed operation boundaries.
 - **[`docs/RELEASING.md`](docs/RELEASING.md)** — Version rule, changelog, release script, signing keys and updates.

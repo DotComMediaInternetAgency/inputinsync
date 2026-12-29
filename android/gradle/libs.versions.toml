@@ -1,0 +1,31 @@
+[versions]
+androidGradlePlugin = "9.0.1"
+kotlin = "2.3.20"
+activity = "1.13.0"
+composeBom = "2026.03.01"
+core = "1.18.0"
+coroutines = "1.9.0"
+datastore = "1.2.1"
+lifecycle = "2.10.0"
+junit = "4.13.2"
+json = "20250517"
+
+[libraries]
+androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity" }
+androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "core" }
+androidx-datastore = { module = "androidx.datastore:datastore-preferences", version.ref = "datastore" }
+androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
+androidx-lifecycle-viewmodel-compose = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
+compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
+compose-icons = { module = "androidx.compose.material:material-icons-extended" }
+compose-material3 = { module = "androidx.compose.material3:material3" }
+compose-navigation-suite = { module = "androidx.compose.material3:material3-adaptive-navigation-suite" }
+compose-ui = { module = "androidx.compose.ui:ui" }
+coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
+junit = { module = "junit:junit", version.ref = "junit" }
+# Android's own org.json is only a stub on the JVM that runs unit tests.
+json = { module = "org.json:json", version.ref = "json" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "androidGradlePlugin" }
+compose-compiler = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

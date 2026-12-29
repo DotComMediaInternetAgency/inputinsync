@@ -237,13 +237,13 @@ impl CoreEngine {
     pub(crate) fn spawn_app_command(
         self: &Arc<Self>,
         command: impl FnOnce(&dyn PlatformDriver) -> Result<(), PlatformError> + Send + 'static,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         let engine = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             if let Err(error) = command(engine.driver.as_ref()) {
                 tracing::warn!("App command failed: {error}");
             }
-        });
+        })
     }
 
     /// Asks for the running apps of the device being driven.
@@ -267,20 +267,26 @@ impl CoreEngine {
         command: WireMessage,
         tx: &mpsc::Sender<Vec<u8>>,
     ) {
-        match (self.remote_peer(), &command) {
-            (Some(peer_id), _) => self.send_to_peer(&peer_id, command),
+        let running = match (self.remote_peer(), &command) {
+            (Some(peer_id), _) => {
+                self.send_to_peer(&peer_id, command);
+                None
+            }
             (None, &WireMessage::AppActivate { pid, .. }) => {
-                self.spawn_app_command(move |d| d.activate_app(pid))
+                Some(self.spawn_app_command(move |d| d.activate_app(pid)))
             }
             (None, &WireMessage::AppAction { pid, action }) => {
-                self.spawn_app_command(move |d| d.app_action(pid, action))
+                Some(self.spawn_app_command(move |d| d.app_action(pid, action)))
             }
-            _ => {}
-        }
+            _ => None,
+        };
         // Quitting and switching take a moment to show up in the list.
         let engine = Arc::clone(self);
         let tx = tx.clone();
         tokio::spawn(async move {
+            if let Some(running) = running {
+                let _ = running.await;
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
             engine.request_apps(&tx);
         });

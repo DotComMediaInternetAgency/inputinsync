@@ -123,6 +123,21 @@ fn respond_pairing(request_id: u64, approve: bool, state: State<'_, AppState>) -
 }
 
 #[tauri::command]
+fn remove_remote(remote_id: String, state: State<'_, AppState>) -> HubSnapshot {
+    state.0.remove_remote(&remote_id)
+}
+
+#[tauri::command]
+fn set_keep_awake(on: bool, state: State<'_, AppState>) -> HubSnapshot {
+    state.0.set_keep_awake(on)
+}
+
+#[tauri::command]
+fn set_phone_remote(on: bool, state: State<'_, AppState>) -> HubSnapshot {
+    state.0.set_phone_remote(on)
+}
+
+#[tauri::command]
 fn dismiss_error(state: State<'_, AppState>) -> HubSnapshot {
     state.0.dismiss_error()
 }
@@ -666,6 +681,9 @@ pub fn run() {
             request_pairing,
             respond_pairing,
             cancel_pairing,
+            remove_remote,
+            set_phone_remote,
+            set_keep_awake,
             add_manual_peer,
             scan_network,
             remove_peer,

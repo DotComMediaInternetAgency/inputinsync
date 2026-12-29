@@ -80,6 +80,7 @@ interface PairingRequest {
   hostOs: string;
   address: string;
   shareOnly: boolean;
+  remote: boolean;
 }
 
 interface HubSnapshot {
@@ -109,6 +110,7 @@ interface HubSnapshot {
   permissions: PermissionsStatus;
   handoffWarning: HandoffWarning | null;
   lastError: string | null;
+  remotes: { id: string; name: string }[];
   pairingRequest: PairingRequest | null;
   awaitingPeerId: string | null;
   tailscaleRunning: boolean;
@@ -174,6 +176,7 @@ const FALLBACK_STATE: HubSnapshot = {
   token: "",
   shareUrl: "",
   peers: [],
+  remotes: [],
   activePointerPeerId: null,
   remoteUnlock: true,
   switchTrigger: DEFAULT_PRESETS[0].trigger,
@@ -446,6 +449,11 @@ export default function App() {
     if (res) setHub(res);
   };
 
+  const handleRemoveRemote = async (remoteId: string) => {
+    const res = await callTauri<HubSnapshot>("remove_remote", { remoteId });
+    if (res) setHub(res);
+  };
+
   const handleDismissWarning = async () => {
     const res = await callTauri<HubSnapshot>("dismiss_warning");
     if (res) setHub(res);
@@ -543,12 +551,16 @@ export default function App() {
           >
             <ShieldAlert className="w-7 h-7 text-warning" aria-hidden="true" />
             <h2 id="pairing-request-title" className="text-headline-sm text-dark-on-surface break-words">
-              {hub.pairingRequest.shareOnly
+              {hub.pairingRequest.remote
+                ? `Let ${hub.pairingRequest.deviceName} control this device from a phone?`
+                : hub.pairingRequest.shareOnly
                 ? `Let ${hub.pairingRequest.deviceName} send tabs and text here?`
                 : `Allow ${hub.pairingRequest.deviceName} to control this device?`}
             </h2>
             <p id="pairing-request-detail" className="text-body-sm text-dark-on-surface-variant">
-              {hub.pairingRequest.shareOnly
+              {hub.pairingRequest.remote
+                ? "It will be able to see this screen, move the mouse, type, manage apps and use the clipboard, at any time until you remove it."
+                : hub.pairingRequest.shareOnly
                 ? "It can only send you tabs and text. It cannot control this device or read your clipboard."
                 : "It will be able to move the mouse, type and share the clipboard here."}{" "}
               Approve only if you started this request.
@@ -967,6 +979,36 @@ export default function App() {
                     <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
+              </div>
+            ))}
+          </section>
+        )}
+
+        {hub.remotes.length > 0 && (
+          <section aria-label="Phones" className="flex flex-col gap-1.5">
+            <h3 className="text-label-sm text-dark-on-surface-variant">Phones</h3>
+            {hub.remotes.map((phone) => (
+              <div
+                key={phone.id}
+                className="flex items-center justify-between gap-gutter-sm rounded-md bg-dark-surface-container-low border border-dark-outline-variant px-gutter-md py-gutter-sm"
+              >
+                <div className="min-w-0">
+                  <div className="text-body-md text-dark-on-surface font-medium truncate">
+                    {phone.name}
+                  </div>
+                  <div className="font-mono text-mono-sm text-dark-on-surface-variant truncate">
+                    Android remote
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleRemoveRemote(phone.id)}
+                  title="Remove phone"
+                  aria-label={`Remove ${phone.name}`}
+                  className="inline-flex items-center justify-center w-7 h-7 shrink-0 rounded border border-dark-outline-variant text-dark-on-surface-variant hover:text-dark-on-surface hover:bg-dark-surface-container-high"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
             ))}
           </section>

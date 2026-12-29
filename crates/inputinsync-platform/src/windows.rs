@@ -852,6 +852,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         bundle_or_exe: format!("hwnd:{hwnd:?}"),
         title,
         is_active: hwnd == fg,
+        is_hidden: IsIconic(hwnd) != 0,
         icon_png_base64: None,
     });
     1

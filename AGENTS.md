@@ -38,6 +38,7 @@ This repository follows these guidelines and the engineering contract in [`docs/
   - The Border Warp Sound preference (`warp_sound`, default enabled) gates `PlatformDriver::play_warp_sound`, which synthesizes a soft wind cue in `crates/inputinsync-platform` and plays it asynchronously off the input hook only when leaving a screen border (`!effect.entering`).
   - The Shared keyboard and mouse preference (`shared_control`, default enabled) uses `CLAIM`/`ATTACH` so input follows the computer in use. Edge failsafe (`edge_resistance`, default `medium`) and warp volume (`warp_volume`, default `100`) are persisted too. Switching rules and thresholds are in `docs/DEVELOPER_INSTRUCTIONS.md` section 2; keep UI, state, protocol, KVM behavior, and platform docs aligned.
   - Game mode (`game_mode`) is one global switch. Pausing must remove the input hooks, not only ignore input. See "Game mode" in `docs/DEVELOPER_INSTRUCTIONS.md`.
+  - Phones (`android/`) are remotes, never peers: keep them out of `peers`, and run web and phone sessions through `controller.rs`. See "Phone remote" in `docs/DEVELOPER_INSTRUCTIONS.md` and `docs/ANDROID.md`.
   - Sending a tab (`tabs.rs`) needs a paired device, not a connected one; text (`TEXT_SHARE`) likewise. Never send private-window pages, or log addresses or text. Share-only pairings (`share_only`) must never gain control: keep new features behind the `accepts` guard. See "Send a tab" in `docs/DEVELOPER_INSTRUCTIONS.md`.
   - Statistics are counts only (`stats.json`, never contents), shared between paired devices. Follow the Statistics rules in `docs/DEVELOPER_INSTRUCTIONS.md` when adding or changing a counter.
   - Mobile screen mirroring uses changed JPEG frames and separate pointer messages over the authenticated WebSocket. Keep capture in `PlatformDriver`, with ScreenCaptureKit on macOS and GDI on Windows, and use frame acknowledgements to bound in-flight images. Do not describe WebRTC or hardware video encoding as implemented.
@@ -51,6 +52,7 @@ This repository follows these guidelines and the engineering contract in [`docs/
 ## Developer Verification Gate
 
 - Run applicable static checks after source edits. The composed `npm run verify:prebuild` also runs lint and tests; run tests or that full gate only when the user asks to test or verify the implementation.
+- For `android/` changes, `npm run verify:android` runs its unit tests and lint without producing an APK. It needs JDK 17 and the Android SDK.
 - See [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for toolchain prerequisites and external/authorized build & install commands.
 
 ## Recommended Skills & Engineering References

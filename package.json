@@ -10,7 +10,8 @@
     "tauri": "tauri",
     "typecheck": "tsc --noEmit",
     "rust:verify": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace",
-    "verify:prebuild": "node scripts/verify-prebuild.mjs"
+    "verify:prebuild": "node scripts/verify-prebuild.mjs",
+    "verify:android": "cd android && ./gradlew testDebugUnitTest lintDebug"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",

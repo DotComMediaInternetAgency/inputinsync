@@ -9,6 +9,7 @@ use inputinsync_protocol::{ActiveAppInfo, AppHandoffRequest, HandoffStatus, Scre
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod awake;
 mod games;
 #[cfg(any(target_os = "windows", test))]
 mod hook_watch;
@@ -363,6 +364,10 @@ pub trait PlatformDriver: Send + Sync {
     fn launched_at_login(&self) -> bool {
         false
     }
+    /// Holds off sleep and the idle lock while `active`; call it repeatedly.
+    fn keep_awake(&self, active: bool) {
+        awake::set(active);
+    }
     /// Keeps the system from slowing the app down while it is in the background.
     fn stay_responsive(&self) {}
     fn get_clipboard_text(&self) -> Option<String>;
@@ -580,6 +585,22 @@ pub(crate) fn lan_ipv4_addresses() -> Vec<String> {
         ips.push("127.0.0.1".into());
     }
     ips
+}
+
+/// This device's own Tailscale IPv4 addresses.
+pub fn tailscale_ipv4_addresses() -> Vec<String> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.ip() {
+            std::net::IpAddr::V4(v4)
+                if v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]) =>
+            {
+                Some(v4.to_string())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 pub(crate) fn parse_tailscale_peers_json(stdout: &[u8]) -> Vec<TailnetPeer> {

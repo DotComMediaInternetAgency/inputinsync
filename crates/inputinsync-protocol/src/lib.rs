@@ -64,6 +64,9 @@ pub struct ActiveAppInfo {
     pub bundle_or_exe: String,
     pub title: String,
     pub is_active: bool,
+    /// Hidden on macOS, minimised on Windows.
+    #[serde(default)]
+    pub is_hidden: bool,
     pub icon_png_base64: Option<String>,
 }
 
@@ -226,6 +229,9 @@ pub struct PairHelloPayload {
     /// Pair for sending tabs and text only, never for control.
     #[serde(default)]
     pub share_only: bool,
+    /// Pair as a phone remote: it drives this device and is never a KVM peer.
+    #[serde(default)]
+    pub remote: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +251,9 @@ pub struct PairAckPayload {
     /// Repeats `PairHelloPayload::share_only`; older builds leave it unset.
     #[serde(default)]
     pub share_only: bool,
+    /// Repeats `PairHelloPayload::remote`; older builds leave it unset.
+    #[serde(default)]
+    pub remote: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,7 +322,7 @@ impl ScreenRegion {
 /// Raised when devices of different builds can no longer work together.
 pub const PROTOCOL_VERSION: u16 = 5;
 
-/// Wire protocol message variants (`0x01`–`0x56`).
+/// Wire protocol message variants (`0x01`–`0x58`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireMessage {
     MouseMoveRel {
@@ -476,6 +485,12 @@ pub enum WireMessage {
     AuthResult {
         accepted: bool,
         mac: [u8; 32],
+    },
+    /// Turns an authenticated phone connection into a remote-control session.
+    RemoteSession,
+    /// Where a phone can reach this computer, best first, as `host:port`.
+    HostAddresses {
+        addresses: Vec<String>,
     },
     /// Keeps both ends of a pairing in the same state.
     LinkState {
@@ -712,6 +727,13 @@ impl WireMessage {
                 buf.extend_from_slice(&json);
             }
             Self::AuthHello => buf.push(0x52),
+            Self::RemoteSession => buf.push(0x57),
+            Self::HostAddresses { addresses } => {
+                buf.push(0x58);
+                let json = serde_json::to_vec(addresses)?;
+                buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&json);
+            }
             Self::AuthChallenge { nonce } => {
                 buf.push(0x53);
                 buf.extend_from_slice(nonce);
@@ -944,6 +966,17 @@ impl WireMessage {
                 })
             }
             0x3B => Ok(Self::TextPicker),
+            0x57 => Ok(Self::RemoteSession),
+            0x58 => {
+                let json = p
+                    .get(..4)
+                    .map(|len| u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize)
+                    .and_then(|len| p[4..].get(..len))
+                    .ok_or(ProtocolError::Truncated(op))?;
+                Ok(Self::HostAddresses {
+                    addresses: serde_json::from_slice(json)?,
+                })
+            }
             0x3C => {
                 let bytes: [u8; 9] = p
                     .get(..9)
@@ -1212,6 +1245,7 @@ mod tests {
             WireMessage::HeartbeatAck { ts_ms: 1734900000 },
             WireMessage::PairHello(PairHelloPayload {
                 share_only: true,
+                remote: false,
                 request_approval: false,
                 device_name: "MacBook-Air".into(),
                 host_os: "macos".into(),
@@ -1220,6 +1254,7 @@ mod tests {
             }),
             WireMessage::PairAck(PairAckPayload {
                 share_only: true,
+                remote: false,
                 accepted: true,
                 device_name: "Office-PC".into(),
                 host_os: "windows".into(),

@@ -146,6 +146,23 @@ One global switch (`game_mode`, saved); there are no per-game choices. `paused_g
 - The open control link sends `HEARTBEAT` every 500 ms (`forward_to_peers`). One left unanswered for 2.5 s, or a send stalled for 3 s, drops the link, releases the pointer and discards what was queued. The controlled side releases input when a controller that sends heartbeats is silent for 8 s. Older peers already answer heartbeats. The 3 s check on a separate connection cannot see a dead control link.
 - `logfile.rs` writes `inputinsync.log` beside the settings, one old file kept past 1 MB. Only messages from InputInSync's own crates are written, without fields. Never log addresses, device names, typed or copied text, or keys.
 
+## Phone remote (Android app)
+
+- A phone pairs through the usual approval with `remote: true`. It is stored in `remotes` and
+  `remote_keys`, never in `peers`, so it has no place in the display layout and cannot be crossed
+  into. Its key opens only a `REMOTE_SESSION`.
+- `controller.rs` runs both the web controller and the phone session. Add a controller feature
+  there once, then to `web-mobile/` and `android/`, and keep `Wire.kt` in step with the protocol
+  crate.
+- The `phone_remote` preference (default on) refuses new phones and ends open sessions.
+- The `keep_awake` preference (default on) holds off sleep and the idle lock through
+  `PlatformDriver::keep_awake` only while a phone or web controller is connected, never for a
+  computer peer, which stays connected all day. macOS runs `caffeinate`; Windows uses
+  `SetThreadExecutionState`, which does not stop a policy-enforced screen saver lock.
+- `HOST_ADDRESSES` lets the phone follow the computer between LAN and Tailscale. Ports are fixed
+  at 7445.
+- See [`ANDROID.md`](ANDROID.md).
+
 ## 3. Treat persistence, protocol, and errors as contracts
 
 - Keep wire formats little-endian and update `docs/PROTOCOL.md` in the same change as any opcode or framing change. Add round-trip coverage for new protocol types.

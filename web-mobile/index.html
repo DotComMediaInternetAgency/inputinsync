@@ -78,6 +78,7 @@
     .app-label div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .app-row.active { background: var(--surface-high); border-color: var(--amber); }
     .app-row.dragging { transition: none; }
+    .app-row.concealed .app-label { opacity: 0.55; }
     .app-action { position: absolute; top: 0; bottom: 0; width: 96px; border: 0; font-size: 12px; font-weight: 600; cursor: pointer; }
     .app-action.hide-app { left: 0; background: var(--amber); color: var(--amber-fg); }
     .app-action.end-app { right: 0; background: #B91C1C; color: #FFF; }
@@ -584,6 +585,10 @@
       label.append(element('div', 'app-name', app.name), element('div', 'app-title', app.title));
       row.append(label);
       if (app.isActive) row.append(element('span', 'app-badge'));
+      if (app.isHidden) {
+        row.classList.add('concealed');
+        label.lastChild.textContent = hostOs === 'windows' ? 'Minimized' : 'Hidden';
+      }
 
       let offset = openCard && openCard.pid === app.pid ? openCard.offset : 0;
       let start = null;

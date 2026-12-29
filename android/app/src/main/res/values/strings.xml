@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">InputInSync</string>
+
+    <string name="my_computers">My computers</string>
+    <string name="on_this_network">On this network</string>
+    <string name="searching_hint">Looking for computers running InputInSync. If it does not appear, add it by its address or Tailscale name.</string>
+    <string name="security_note">Traffic is not encrypted by InputInSync. Use a network you trust, or Tailscale.</string>
+    <string name="connect">Connect</string>
+    <string name="cancel">Cancel</string>
+    <string name="dismiss">Dismiss</string>
+    <string name="remove">Remove</string>
+    <string name="remove_named">Remove %1$s</string>
+    <string name="remove_text">This phone forgets the computer. Also remove the phone under Phones on the computer.</string>
+    <string name="add_by_address">Add by address</string>
+    <string name="address_label">IP address or name</string>
+    <string name="address_hint">For example 192.168.1.20 or a Tailscale name</string>
+    <string name="approve_title">Approve on %1$s</string>
+    <string name="approve_text">Press Approve in the InputInSync window on the computer. This is needed only once.</string>
+    <string name="link_waiting">Choose a computer to open this link on: %1$s</string>
+    <string name="error_update_computer">Update InputInSync on %1$s, then try again.</string>
+    <string name="error_refused">%1$s: %2$s</string>
+    <string name="error_unreachable">InputInSync is not answering on %1$s. Open it there and allow it through the firewall.</string>
+
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_connected">%1$s · Controlling</string>
+    <string name="status_retrying">Not reachable, or phones are off there. Retrying…</string>
+    <string name="status_not_paired">No longer paired. Remove it and connect again.</string>
+    <string name="status_update_needed">Update InputInSync on the computer.</string>
+
+    <string name="disconnect">Disconnect</string>
+    <string name="keyboard">Keyboard</string>
+    <string name="more">More</string>
+    <string name="switch_to">Switch to %1$s</string>
+    <string name="no_other_computer">No other computer connected</string>
+    <string name="clipboard_send">Send phone clipboard to computer</string>
+    <string name="clipboard_get">Copy computer clipboard to phone</string>
+    <string name="clipboard_copied">Copied to this phone</string>
+    <string name="clipboard_empty">The computer\'s clipboard has no text</string>
+
+    <string name="tab_trackpad">Trackpad</string>
+    <string name="tab_screen">Screen</string>
+    <string name="tab_apps">Apps</string>
+
+    <string name="trackpad_hint">Tap to click · Two fingers scroll or right-click · Hold, then move to drag</string>
+    <string name="dragging">Holding the mouse button</string>
+    <string name="mouse_left">Left</string>
+    <string name="mouse_middle">Middle</string>
+    <string name="mouse_right">Right</string>
+    <string name="mouse_hold">Hold</string>
+    <string name="typing_hint">Type here; it appears on the computer</string>
+
+    <string name="direct_touch">Direct touch</string>
+    <string name="follow_pointer">Follow</string>
+    <string name="data_saver">Data saver</string>
+    <string name="fill_screen">Fill the phone screen</string>
+    <string name="notification_shortcut">Notification shortcut</string>
+    <string name="notification_channel">Remote control shortcut</string>
+    <string name="notification_connected">Connected · Tap to control</string>
+    <string name="notification_standby">Standing by · Tap to control</string>
+    <string name="show_app">Show %1$s</string>
+    <string name="app_hidden">Hidden</string>
+    <string name="app_minimized">Minimized</string>
+    <string name="hide_controls">Hide controls</string>
+    <string name="show_controls">Show controls</string>
+    <string name="reset_zoom">Reset zoom (%1$.1f×)</string>
+    <string name="screen_of">Live screen of %1$s</string>
+    <string name="screen_starting">Starting the live screen…</string>
+    <string name="screen_unavailable">Can\'t show the screen of %1$s.</string>
+    <string name="screen_unavailable_mac">Can\'t show the screen of %1$s. Allow Screen Recording for InputInSync on that Mac.</string>
+
+    <string name="search_apps">Search running apps</string>
+    <string name="refresh">Refresh</string>
+    <string name="hide_app">Hide %1$s</string>
+    <string name="minimize_app">Minimize %1$s</string>
+    <string name="end_app">End %1$s</string>
+    <string name="end_app_warning">Unsaved work in this app may be lost.</string>
+    <string name="end_task">End task</string>
+</resources>

@@ -5,6 +5,17 @@ and go up by `0.0.1` only when a release is approved.
 
 ## [Unreleased]
 
+### Added
+
+- **Stay awake while connected** (Settings → Phone, on by default): no sleep, screen saver or
+  idle lock while a phone or the web remote is connected.
+- The phone's app list shows which apps are hidden (minimised on Windows).
+- **Android app** (in `android/`): a native remote with trackpad, live screen, app switching,
+  keyboard, clipboard and link sharing. Approve the phone once on the computer; no QR code.
+- **Settings → Phone** on the computer: allow or block phones, see which are connected, remove
+  them, and see the LAN and Tailscale addresses the app uses. The app learns these by itself and
+  switches between them.
+
 ## [0.1.2] - 2026-12-26
 
 ### Added

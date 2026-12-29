@@ -8,8 +8,10 @@ import {
   Mouse,
   ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
   Zap,
 } from "lucide-react";
+import PhoneSettings, { type PhoneState } from "./PhoneSettings";
 import TabSendSettings, { type TabSettings } from "./TabSendSettings";
 import { LoginItemSetting } from "./LoginItem";
 import Toggle from "./Toggle";
@@ -28,7 +30,7 @@ interface SwitchPreset {
   trigger: SwitchTrigger;
 }
 
-interface HubSnapshot {
+interface HubSnapshot extends PhoneState {
   deviceName: string;
   hostOs: string;
   transportMode: TransportMode;
@@ -61,6 +63,7 @@ const TABS = [
   ["input", "Input", Mouse],
   ["keys", "Keys", Keyboard],
   ["shortcuts", "Shortcuts", Zap],
+  ["phone", "Phone", Smartphone],
   ["system", "System", MonitorCog],
 ] as const;
 
@@ -374,6 +377,27 @@ export default function Settings() {
           }
         />
         </>
+      )}
+
+      {tab === "phone" && (
+        <PhoneSettings
+          state={hub}
+          onAllow={(on) =>
+            invoke<HubSnapshot>("set_phone_remote", { on })
+              .then(setHub)
+              .catch(() => {})
+          }
+          onKeepAwake={(on) =>
+            invoke<HubSnapshot>("set_keep_awake", { on })
+              .then(setHub)
+              .catch(() => {})
+          }
+          onRemove={(remoteId) =>
+            invoke<HubSnapshot>("remove_remote", { remoteId })
+              .then(setHub)
+              .catch(() => {})
+          }
+        />
       )}
 
       {tab === "system" && (

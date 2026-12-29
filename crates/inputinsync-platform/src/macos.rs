@@ -792,16 +792,21 @@ impl MacOsDriver {
 }
 
 /// Reads the apps with a Dock icon from `lsappinfo list`; `front` is the
-/// identifier printed by `lsappinfo front`.
-fn parse_app_list(list: &str, front: &str) -> Vec<ActiveAppInfo> {
+/// identifier printed by `lsappinfo front`, and `visible` what
+/// `lsappinfo visibleProcessList` prints: every app that is not hidden.
+fn parse_app_list(list: &str, front: &str, visible: &str) -> Vec<ActiveAppInfo> {
     let mut apps = Vec::new();
     let (mut name, mut bundle, mut is_active) = ("", "", false);
+    let mut is_hidden = false;
     for line in list.lines().map(str::trim) {
         if let Some((head, asn)) = line.split_once("\" ASN:") {
             if let Some((_, quoted)) = head.split_once(") \"") {
                 name = quoted;
                 bundle = "";
                 is_active = front.strip_prefix("ASN:") == Some(asn.trim());
+                // Never call apps hidden when the list could not be read.
+                let id = format!("ASN:{}-", asn.trim().trim_end_matches(':'));
+                is_hidden = !visible.is_empty() && !visible.contains(&id);
             }
         } else if let Some(id) = line.strip_prefix("bundleID=\"") {
             bundle = id.trim_end_matches('"');
@@ -817,6 +822,7 @@ fn parse_app_list(list: &str, front: &str) -> Vec<ActiveAppInfo> {
                     bundle_or_exe: bundle.to_string(),
                     title: name.to_string(),
                     is_active,
+                    is_hidden,
                     icon_png_base64: None,
                 });
             }
@@ -1400,7 +1406,8 @@ impl PlatformDriver for MacOsDriver {
                 .map_err(|e| PlatformError::Failed(e.to_string()))
         };
         let front = run("front")?;
-        Ok(parse_app_list(&run("list")?, front.trim()))
+        let visible = run("visibleProcessList")?;
+        Ok(parse_app_list(&run("list")?, front.trim(), visible.trim()))
     }
 
     fn activate_app(&self, pid: u32) -> Result<(), PlatformError> {
@@ -1839,7 +1846,13 @@ mod app_tests {
     parentASN="Dock" ASN:0x0-0x2f02f:
     pid = 5198 token=[uid:501] type="Foreground" flavor=3
 "#;
-        let apps = parse_app_list(list, "ASN:0x0-0xa80a8:");
+        // Finder is hidden here, so it is missing from the visible list.
+        let apps = parse_app_list(
+            list,
+            "ASN:0x0-0xa80a8:",
+            r#"ASN:0x0-0xa80a8-"Google_Chrome":"#,
+        );
+        assert!(apps[0].is_hidden && !apps[1].is_hidden);
         let found: Vec<_> = apps
             .iter()
             .map(|a| (a.pid, a.name.as_str(), a.is_active))

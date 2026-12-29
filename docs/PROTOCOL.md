@@ -108,8 +108,8 @@ While the host is controlling a peer, it forwards the phone's input and `0x30`�
 
 | Opcode | Name | Direction | Payload Layout | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| `0x50` | `PAIR_HELLO` | Initiator → Host | `json_len: u32`, `json: [u8; json_len]` | `{ deviceName, hostOs, resolution, pin, requestApproval }` over TCP `:7445`. With `requestApproval: false` it is only a probe. `pin` is unused (always empty), kept so older builds can answer probes. |
-| `0x51` | `PAIR_ACK` | Host → Initiator | `json_len: u32`, `json: [u8; json_len]` | `{ accepted, deviceName, hostOs, resolution, message, secret?, protocol }`. `secret` (256-bit key, hex) is present only when `accepted` is true. `protocol` is `2`; a lower or missing value is shown as "Update InputInSync". |
+| `0x50` | `PAIR_HELLO` | Initiator → Host | `json_len: u32`, `json: [u8; json_len]` | `{ deviceName, hostOs, resolution, pin, requestApproval, shareOnly, remote }` over TCP `:7445`. `remote: true` asks to be a phone remote. With `requestApproval: false` it is only a probe. `pin` is unused (always empty), kept so older builds can answer probes. |
+| `0x51` | `PAIR_ACK` | Host → Initiator | `json_len: u32`, `json: [u8; json_len]` | `{ accepted, deviceName, hostOs, resolution, message, secret?, protocol, shareOnly, remote }`. `remote` echoes the request; a phone does not ask for approval unless a probe echoed it. `secret` (256-bit key, hex) is present only when `accepted` is true. `protocol` is `2`; a lower or missing value is shown as "Update InputInSync". |
 
 **There are no PINs.** With `requestApproval: true` the host shows its user **Approve / Deny** and holds the connection open for up to `60 s` before answering with `PAIR_ACK`. Requests are accepted only from private addresses (RFC 1918, link-local, loopback, Tailscale `100.64.0.0/10` and IPv6 unique-local); public addresses are refused without a prompt. One request can wait at a time, and closing the connection cancels it. The initiator prefers the device's Tailscale address. The key travels in `PAIR_ACK` unencrypted, so only Tailscale or a VPN protects it from someone on the same network.
 
@@ -121,7 +121,19 @@ While the host is controlling a peer, it forwards the phone's input and `0x30`�
 
 Connect, disconnect, edge flips and removal are sent as `LINK_STATE` over an authenticated connection; the receiver applies it and answers with `LINK_STATE`. A change made while the other device is offline is delivered when it returns (removal is only attempted once). A disconnected device answers `HEARTBEAT` with `LINK_STATE` and ignores control and clipboard messages. Connected links reconnect automatically.
 
-### 2.8 Peer Stream Authentication
+### 2.8 Phone Remote Session (Android ↔ Host)
+
+| Opcode | Name | Payload | Description |
+| :--- | :--- | :--- | :--- |
+| `0x57` | `REMOTE_SESSION` | *(empty)* | Sent after authentication with a phone's key. The connection then carries the messages of the Mobile Web Controller, framed as peer messages. Any other use of a phone's key closes the connection. |
+| `0x58` | `HOST_ADDRESSES` | `json_len: u32`, `json: [u8; json_len]` | Host → phone: `["host:port", …]`, the selected network mode's addresses first. Sent at the start and when they change. |
+
+The phone sends `HEARTBEAT` every 2 s and the host answers `HEARTBEAT_ACK`; 8 s of silence ends
+the session and releases held mouse buttons. In a controller session `CLIPBOARD_TEXT` with
+`fetch` set asks for the host's clipboard, without it writes it, both only with Clipboard Sync on.
+`APP_HANDOFF_REQ` with `appKey: "default"` opens the link in the host's default browser.
+
+### 2.9 Peer Stream Authentication
 
 | Opcode | Name | Direction | Payload Layout | Notes |
 | :--- | :--- | :--- | :--- | :--- |
@@ -170,11 +182,14 @@ A pairing is **control** or **share only**. `PAIR_HELLO` and `PAIR_ACK` carry `s
       "bundleOrExe": "com.microsoft.VSCode",
       "title": "ARCHITECTURE.md — inputinsync",
       "isActive": true,
+      "isHidden": false,
       "iconPngBase64": "iVBORw0KGgo..."
     }
   ]
 }
 ```
+`isHidden` means hidden on macOS and minimised on Windows.
+
 *Note: App icons (`32x32` or `48x48` PNG) are cached by `bundleOrExe` on the mobile client so subsequent focus updates only transmit lightweight metadata.*
 
 ---

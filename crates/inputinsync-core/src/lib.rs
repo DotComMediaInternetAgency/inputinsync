@@ -5,11 +5,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse};
@@ -17,8 +16,9 @@ use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use inputinsync_platform::{
-    is_web_url, native_driver, AppInputCallback, Game, GameChoice, KvmHookCallback, KvmHookEvent,
-    LoginItemStatus, PermissionsStatus, PlatformDriver, PlatformError, Rect, TailnetPeer,
+    is_web_url, native_driver, tailscale_ipv4_addresses, AppInputCallback, Game, GameChoice,
+    KvmHookCallback, KvmHookEvent, LoginItemStatus, PermissionsStatus, PlatformDriver,
+    PlatformError, Rect, TailnetPeer,
 };
 use inputinsync_protocol::{
     default_switch_presets, AppHandoffRequest, AppsListPayload, HandoffStatus, HostStatePayload,
@@ -36,6 +36,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Semaphore};
 mod logfile;
 pub use logfile::init as init_log;
 mod auth;
+mod controller;
 mod game;
 mod kvm;
 mod mobile;
@@ -183,11 +184,21 @@ pub struct HandoffWarning {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingRequest {
+    /// A phone asking to be a remote.
+    pub remote: bool,
     pub id: u64,
     pub device_name: String,
     pub host_os: String,
     pub address: String,
     pub share_only: bool,
+}
+
+/// A phone paired as a remote. It is not a KVM peer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDevice {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,6 +215,21 @@ pub struct HubSnapshot {
     pub token: String,
     pub share_url: String,
     pub peers: Vec<PeerDevice>,
+    /// Phones that may control this device.
+    #[serde(default)]
+    pub remotes: Vec<RemoteDevice>,
+    /// Whether paired phones may connect and new ones may ask to.
+    #[serde(default)]
+    pub phone_remote: bool,
+    /// Stay awake and unlocked while a phone or web controller is connected.
+    #[serde(default)]
+    pub keep_awake: bool,
+    /// Ids of the phones connected right now.
+    #[serde(default)]
+    pub connected_remotes: Vec<String>,
+    /// Where a phone can reach this device, best first.
+    #[serde(default)]
+    pub phone_addresses: Vec<String>,
     pub active_pointer_peer_id: Option<String>,
     pub remote_unlock: bool,
     pub launch_at_login: bool,
@@ -284,6 +310,15 @@ struct PersistedConfig {
     /// Pairing keys by peer id. Kept out of `PeerDevice` so the UI never sees them.
     #[serde(default)]
     peer_keys: HashMap<String, String>,
+    #[serde(default)]
+    remotes: Vec<RemoteDevice>,
+    #[serde(default)]
+    phone_remote: Option<bool>,
+    #[serde(default)]
+    keep_awake: Option<bool>,
+    /// Keys of paired phones by id, apart from the peer keys.
+    #[serde(default)]
+    remote_keys: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -430,6 +465,8 @@ pub struct CoreEngine {
     last_clipboard: RwLock<Option<String>>,
     /// Lock order: `state` before `peer_keys`.
     peer_keys: RwLock<HashMap<String, String>>,
+    /// Lock order: `state` before `remote_keys`.
+    remote_keys: RwLock<HashMap<String, String>>,
     /// Address and name of online Tailscale peers, refreshed by a single poller.
     tailscale_peers: RwLock<Vec<TailnetPeer>>,
     /// Tailscale addresses that did not answer: true if the connection timed out
@@ -438,6 +475,8 @@ pub struct CoreEngine {
     kvm_port: OnceLock<u16>,
     /// App lists received from controlled peers, for mobile controllers.
     peer_apps: broadcast::Sender<(String, AppsListPayload)>,
+    /// Web controllers connected right now.
+    web_remotes: AtomicUsize,
     /// One search at a time.
     sweeping: AtomicBool,
     /// Ends the pairing request this device is waiting on.
@@ -527,6 +566,11 @@ impl CoreEngine {
             token,
             share_url: String::new(),
             peers,
+            remotes: cfg.remotes,
+            phone_remote: cfg.phone_remote.unwrap_or(true),
+            keep_awake: cfg.keep_awake.unwrap_or(true),
+            connected_remotes: Vec::new(),
+            phone_addresses: Vec::new(),
             active_pointer_peer_id: None,
             remote_unlock: cfg.remote_unlock.unwrap_or(true),
             launch_at_login: cfg.launch_at_login.unwrap_or(true),
@@ -576,10 +620,12 @@ impl CoreEngine {
             tab_window: OnceLock::new(),
             runtime: OnceLock::new(),
             peer_keys: RwLock::new(peer_keys),
+            remote_keys: RwLock::new(cfg.remote_keys),
             tailscale_peers: RwLock::new(Vec::new()),
             unanswered: RwLock::new(HashMap::new()),
             kvm_port: OnceLock::new(),
             peer_apps: broadcast::channel(4).0,
+            web_remotes: AtomicUsize::new(0),
             sweeping: AtomicBool::new(false),
             pair_cancel: Mutex::new(None),
             recording_until: Mutex::new(None),
@@ -591,6 +637,7 @@ impl CoreEngine {
     }
 
     fn rebuild_share_url(s: &mut HubSnapshot) {
+        s.phone_addresses = phone_addresses(s, &tailscale_ipv4_addresses());
         s.share_url = match s.transport_mode {
             TransportMode::LanVpn => {
                 format!("http://{}:{}/?t={}", s.selected_lan_ip, s.port, s.token)
@@ -625,6 +672,10 @@ impl CoreEngine {
             updates: s.updates,
             peers: s.peers.iter().filter(|p| p.paired).cloned().collect(),
             peer_keys: self.peer_keys.read().unwrap().clone(),
+            remotes: s.remotes.clone(),
+            phone_remote: Some(s.phone_remote),
+            keep_awake: Some(s.keep_awake),
+            remote_keys: self.remote_keys.read().unwrap().clone(),
         });
     }
 
@@ -853,6 +904,7 @@ impl CoreEngine {
             let hello = WireMessage::PairHello(PairHelloPayload {
                 request_approval: true,
                 share_only,
+                remote: false,
                 pin: String::new(),
                 device_name: s.device_name.clone(),
                 host_os: s.host_os.clone(),
@@ -1028,6 +1080,7 @@ impl CoreEngine {
         WireMessage::PairHello(PairHelloPayload {
             request_approval: false,
             share_only: false,
+            remote: false,
             pin: String::new(),
             device_name: s.device_name.clone(),
             host_os: s.host_os.clone(),
@@ -1378,7 +1431,7 @@ impl CoreEngine {
     /// listed too, so one reachable direction is enough to find each other.
     pub fn handle_pair_hello(&self, remote_ip: &str, req: &PairHelloPayload) -> WireMessage {
         let ip = remote_ip.parse::<std::net::IpAddr>();
-        if let (true, Ok(ip)) = (is_private_network(remote_ip), ip) {
+        if let (true, false, Ok(ip)) = (is_private_network(remote_ip), req.remote, ip) {
             let listed = self
                 .state
                 .read()
@@ -1398,6 +1451,7 @@ impl CoreEngine {
         match self.pair_ack(None, "") {
             WireMessage::PairAck(ack) => WireMessage::PairAck(PairAckPayload {
                 share_only: req.share_only,
+                remote: req.remote,
                 ..ack
             }),
             other => other,
@@ -1507,6 +1561,74 @@ impl CoreEngine {
         key
     }
 
+    /// Records a phone as a remote and returns its new key. Pairing the same
+    /// phone again replaces its old key.
+    fn accept_remote(&self, name: String) -> String {
+        let mut s = self.state.write().unwrap();
+        let key = auth::generate_key();
+        let id = format!("remote-{}", &auth::generate_key()[..12]);
+        let mut keys = self.remote_keys.write().unwrap();
+        s.remotes.retain(|r| {
+            let same = r.name == name;
+            if same {
+                keys.remove(&r.id);
+            }
+            !same
+        });
+        keys.insert(id.clone(), key.clone());
+        drop(keys);
+        s.remotes.push(RemoteDevice { id, name });
+        s.last_error = None;
+        self.persist(&s);
+        key
+    }
+
+    /// Forgets a phone; its open session ends at once.
+    pub fn remove_remote(&self, remote_id: &str) -> HubSnapshot {
+        {
+            let mut s = self.state.write().unwrap();
+            s.remotes.retain(|r| r.id != remote_id);
+            self.remote_keys.write().unwrap().remove(remote_id);
+            self.persist(&s);
+        }
+        self.snapshot()
+    }
+
+    pub fn set_phone_remote(&self, on: bool) -> HubSnapshot {
+        {
+            let mut s = self.state.write().unwrap();
+            s.phone_remote = on;
+            self.persist(&s);
+        }
+        self.snapshot()
+    }
+
+    pub fn set_keep_awake(&self, on: bool) -> HubSnapshot {
+        {
+            let mut s = self.state.write().unwrap();
+            s.keep_awake = on;
+            self.persist(&s);
+        }
+        self.snapshot()
+    }
+
+    fn wants_awake(&self) -> bool {
+        let s = self.state.read().unwrap();
+        s.keep_awake
+            && (!s.connected_remotes.is_empty() || self.web_remotes.load(Ordering::SeqCst) > 0)
+    }
+
+    /// The paired phone that holds `key`, while phones are allowed.
+    fn remote_for_key(&self, key: &str) -> Option<String> {
+        if !self.state.read().unwrap().phone_remote {
+            return None;
+        }
+        let keys = self.remote_keys.read().unwrap();
+        keys.iter()
+            .find(|(_, k)| k.as_str() == key)
+            .map(|(id, _)| id.clone())
+    }
+
     /// The Tailscale address of a peer, matched by address or else by name.
     fn tailnet_address(&self, address: &str, name: &str) -> Option<String> {
         let (host, port) = address.rsplit_once(':')?;
@@ -1554,6 +1676,7 @@ impl CoreEngine {
             secret,
             protocol: PROTOCOL_VERSION,
             share_only: false,
+            remote: false,
         })
     }
 
@@ -2225,6 +2348,30 @@ fn is_private_network(ip: &str) -> bool {
     }
 }
 
+/// LAN and Tailscale addresses for phones, in the order the selected network
+/// mode prefers. Tailscale's name stays the same when networks change.
+fn phone_addresses(s: &HubSnapshot, tailnet_ips: &[String]) -> Vec<String> {
+    let mut lan: Vec<String> = vec![s.selected_lan_ip.clone()];
+    lan.extend(s.lan_interfaces.iter().cloned());
+    let mut tailnet = Vec::new();
+    if !tailnet_ips.is_empty() {
+        tailnet.push(s.tailscale_address.clone());
+        tailnet.extend(tailnet_ips.iter().cloned());
+    }
+    let (first, second) = match s.transport_mode {
+        TransportMode::Tailscale => (tailnet, lan),
+        TransportMode::LanVpn => (lan, tailnet),
+    };
+    let mut all = Vec::new();
+    for host in first.into_iter().chain(second) {
+        let address = format!("{host}:7445");
+        if !host.is_empty() && host != "127.0.0.1" && !all.contains(&address) {
+            all.push(address);
+        }
+    }
+    all
+}
+
 fn is_tailnet(host: &str) -> bool {
     host.ends_with(".ts.net")
         || host
@@ -2351,7 +2498,9 @@ async fn await_approval(
     remote_ip: &str,
     req: PairHelloPayload,
 ) -> WireMessage {
-    let refusal = if !is_private_network(remote_ip) {
+    let refusal = if req.remote && !eng.state.read().unwrap().phone_remote {
+        Some("Phone connections are turned off on that computer")
+    } else if !is_private_network(remote_ip) {
         Some("Pairing is only allowed from your local network, VPN or Tailscale")
     } else if req.device_name == eng.state.read().unwrap().device_name {
         Some("Both devices have the same name; rename one and pair again")
@@ -2376,7 +2525,8 @@ async fn await_approval(
         device_name: req.device_name.clone(),
         host_os: req.host_os.clone(),
         address: remote_ip.to_string(),
-        share_only: req.share_only,
+        share_only: req.share_only && !req.remote,
+        remote: req.remote,
     });
 
     let mut probe = [0u8; 1];
@@ -2403,6 +2553,16 @@ async fn await_approval(
     }
 
     match answer {
+        Some(true) if req.remote => {
+            let secret = eng.accept_remote(req.device_name);
+            match eng.pair_ack(Some(secret), "Paired") {
+                WireMessage::PairAck(ack) => WireMessage::PairAck(PairAckPayload {
+                    remote: true,
+                    ..ack
+                }),
+                other => other,
+            }
+        }
         Some(true) => {
             let share_only = req.share_only;
             let secret = {
@@ -2485,6 +2645,7 @@ async fn handle_peer_connection(eng: Arc<CoreEngine>, stream: TcpStream, remote_
                     .read()
                     .unwrap()
                     .values()
+                    .chain(eng.remote_keys.read().unwrap().values())
                     .find(|key| auth::verify_client(key, &server_nonce, &nonce, &mac))
                     .cloned();
                 Some(match &session_key {
@@ -2497,6 +2658,15 @@ async fn handle_peer_connection(eng: Arc<CoreEngine>, stream: TcpStream, remote_
                         mac: [0; 32],
                     },
                 })
+            }
+            // Only a phone's own key opens a remote session.
+            WireMessage::RemoteSession => {
+                let key = session_key.clone().unwrap_or_default();
+                let Some(remote_id) = eng.remote_for_key(&key) else {
+                    break;
+                };
+                controller::serve_phone(Arc::clone(&eng), reader, tx, remote_id).await;
+                return;
             }
             // A viewer pulls frames one at a time, so none can pile up.
             WireMessage::MirrorStreamToggle {
@@ -2659,9 +2829,11 @@ fn dispatch_peer_message(
             let share = eng.stats.lock().unwrap().share();
             return share.map(|json| WireMessage::StatsRes { json });
         }
-        WireMessage::AppActivate { pid, .. } => eng.spawn_app_command(move |d| d.activate_app(pid)),
+        WireMessage::AppActivate { pid, .. } => {
+            eng.spawn_app_command(move |d| d.activate_app(pid));
+        }
         WireMessage::AppAction { pid, action } => {
-            eng.spawn_app_command(move |d| d.app_action(pid, action))
+            eng.spawn_app_command(move |d| d.app_action(pid, action));
         }
         WireMessage::ClipboardText { fetch: false, text } => {
             if eng.state.read().unwrap().clipboard_sync {
@@ -2961,6 +3133,15 @@ pub async fn serve_kvm_peer_network(engine: Arc<CoreEngine>, kvm_port: u16, disc
         }
     });
 
+    let awake_engine = Arc::clone(&engine);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            awake_engine.driver.keep_awake(awake_engine.wants_awake());
+        }
+    });
+
     let stats_engine = Arc::clone(&engine);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -3149,109 +3330,7 @@ async fn ws_handler(
     if query.t.as_deref() != Some(expected.as_str()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    ws.on_upgrade(move |socket| handle_ws_session(socket, engine))
-}
-
-async fn handle_ws_session(socket: WebSocket, engine: Arc<CoreEngine>) {
-    // Sending and receiving are separate, so a large frame on its way out never
-    // holds up pointer input on its way in.
-    let (mut sink, mut incoming) = socket.split();
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
-    let (frame_tx, mut frames) = mpsc::channel::<Vec<u8>>(1);
-    let mut writer = tokio::spawn(async move {
-        loop {
-            // Small messages go ahead of the next frame.
-            let out = tokio::select! {
-                biased;
-                Some(out) = rx.recv() => out,
-                Some(frame) = frames.recv() => frame,
-                else => break,
-            };
-            if sink.send(Message::Binary(out.into())).await.is_err() {
-                break;
-            }
-        }
-    });
-    let (view, watched) = watch::channel(MirrorView::default());
-    let drawn = Arc::new(Semaphore::new(FRAMES_IN_FLIGHT));
-    tokio::spawn(stream_mirror(
-        Arc::clone(&engine),
-        watched.clone(),
-        Arc::clone(&drawn),
-        frame_tx,
-    ));
-    tokio::spawn(stream_pointer(Arc::clone(&engine), watched, tx.clone()));
-
-    // Listing and switching apps runs system commands, so none of it may block
-    // this loop: frames and input keep flowing meanwhile.
-    let mut peer_apps = engine.peer_apps.subscribe();
-    let mut shown = HostStatePayload::default();
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-
-    loop {
-        tokio::select! {
-            _ = &mut writer => break,
-            // The pointer also moves between devices without the phone asking.
-            _ = tick.tick() => {
-                let state = engine.host_state();
-                if state != shown {
-                    shown = state.clone();
-                    if let Ok(bin) = WireMessage::HostState(state).encode() {
-                        let _ = tx.try_send(bin);
-                    }
-                    engine.request_apps(&tx);
-                }
-            }
-            Ok((peer_id, apps)) = peer_apps.recv() => {
-                if engine.remote_peer().as_deref() == Some(peer_id.as_str()) {
-                    if let Ok(bin) = WireMessage::AppsListRes(apps).encode() {
-                        let _ = tx.try_send(bin);
-                    }
-                }
-            }
-            received = incoming.next() => {
-                let Some(Ok(Message::Binary(bytes))) = received else { break };
-                let Ok(msg) = WireMessage::decode(&bytes) else { continue };
-                match msg {
-                    input @ (WireMessage::MouseMoveRel { .. }
-                    | WireMessage::MouseMoveAbs { .. }
-                    | WireMessage::MouseDown { .. }
-                    | WireMessage::MouseUp { .. }
-                    | WireMessage::Wheel { .. }
-                    | WireMessage::KeyDown { .. }
-                    | WireMessage::KeyUp { .. }
-                    | WireMessage::TextInput { .. }) => engine.mobile_input(input),
-                    WireMessage::SwitchDevice => {
-                        engine.with_kvm(|kvm, ctx| kvm.toggle(None, ctx));
-                    }
-                    WireMessage::AppsListReq => engine.request_apps(&tx),
-                    command @ (WireMessage::AppActivate { .. } | WireMessage::AppAction { .. }) => {
-                        engine.mobile_app_command(command, &tx)
-                    }
-                    WireMessage::AppHandoffReq(req) => {
-                        let res = engine.handle_app_handoff(req);
-                        if let Ok(bin) = res.encode() {
-                            let _ = tx.send(bin).await;
-                        }
-                    }
-                    WireMessage::MirrorStreamToggle {
-                        enabled, max_width, region, ..
-                    } => view.send_modify(|v| {
-                        v.starts += u32::from(enabled && !v.active);
-                        v.active = enabled;
-                        v.max_width = max_width.clamp(320, 1920);
-                        v.region = region;
-                    }),
-                    WireMessage::FrameAck if drawn.available_permits() < FRAMES_IN_FLIGHT => {
-                        drawn.add_permits(1);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    view.send_modify(|v| v.active = false);
-    writer.abort();
+    ws.on_upgrade(move |socket| controller::serve_web(socket, engine))
 }
 
 #[cfg(test)]
@@ -3672,6 +3751,7 @@ mod tests {
         let asker = PairHelloPayload {
             request_approval: false,
             share_only: false,
+            remote: false,
             pin: String::new(),
             device_name: "Studio".into(),
             host_os: "macos".into(),
@@ -3777,5 +3857,131 @@ mod tests {
             .await
             .expect("the link was kept")
             .unwrap();
+    }
+
+    /// Pairs as a phone would and returns its key.
+    async fn pair_phone(mac: &Arc<CoreEngine>, addr: &str) -> String {
+        let hello = WireMessage::PairHello(PairHelloPayload {
+            device_name: "Phone".into(),
+            host_os: "android".into(),
+            resolution: "1080x2400".into(),
+            pin: String::new(),
+            request_approval: true,
+            share_only: false,
+            remote: true,
+        });
+        let approve = async {
+            loop {
+                if let Some(request) = mac.snapshot().pairing_request {
+                    assert!(request.remote);
+                    mac.respond_pairing(request.id, true);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (reply, ()) = tokio::join!(tcp_roundtrip(addr, &hello, 5000), approve);
+        let (WireMessage::PairAck(ack), _) = reply.unwrap() else {
+            panic!("expected a pairing answer");
+        };
+        assert!(ack.remote);
+        ack.secret.expect("approval returns a key")
+    }
+
+    #[tokio::test]
+    async fn a_phone_pairs_as_a_remote_and_never_as_a_peer() {
+        let mac = CoreEngine::new(7444);
+        mac.state.write().unwrap().peers.clear();
+        let addr = serve(&mac, "Mac").await;
+        let key = pair_phone(&mac, &addr).await;
+        assert!(mac.snapshot().peers.is_empty());
+        assert_eq!(mac.snapshot().remotes.last().unwrap().name, "Phone");
+
+        // Its key opens a remote session and answers heartbeats there.
+        let mut stream = auth::connect(&addr, &key, Duration::from_secs(2))
+            .await
+            .unwrap();
+        auth::write_frame(&mut stream, &WireMessage::RemoteSession)
+            .await
+            .unwrap();
+        auth::write_frame(&mut stream, &WireMessage::Heartbeat { ts_ms: 7 })
+            .await
+            .unwrap();
+        let answered = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let msg = auth::read_frame(&mut stream, 16 * 1024 * 1024).await?;
+                if msg == (WireMessage::HeartbeatAck { ts_ms: 7 }) {
+                    return Ok::<_, String>(());
+                }
+            }
+        })
+        .await;
+        assert!(matches!(answered, Ok(Ok(()))));
+
+        // Removing the phone ends that session and refuses its key.
+        let id = mac.snapshot().remotes.last().unwrap().id.clone();
+        mac.remove_remote(&id);
+        let closed = tokio::time::timeout(Duration::from_secs(3), async {
+            while auth::read_frame(&mut stream, 16 * 1024 * 1024)
+                .await
+                .is_ok()
+            {}
+        })
+        .await;
+        assert!(closed.is_ok());
+        assert!(auth::connect(&addr, &key, Duration::from_secs(2))
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn stays_awake_only_while_someone_is_connected() {
+        let engine = CoreEngine::new(7444);
+        assert!(!engine.wants_awake());
+        engine
+            .state
+            .write()
+            .unwrap()
+            .connected_remotes
+            .push("remote-1".into());
+        assert!(engine.wants_awake());
+        engine.set_keep_awake(false);
+        assert!(!engine.wants_awake());
+    }
+
+    #[tokio::test]
+    async fn phones_can_be_turned_off() {
+        let mac = CoreEngine::new(7444);
+        let addr = serve(&mac, "Mac").await;
+        let key = pair_phone(&mac, &addr).await;
+        assert!(mac.remote_for_key(&key).is_some());
+        mac.set_phone_remote(false);
+        assert!(mac.remote_for_key(&key).is_none());
+    }
+
+    #[test]
+    fn phone_addresses_follow_the_network_mode() {
+        let engine = CoreEngine::new(7444);
+        let mut s = engine.snapshot();
+        s.selected_lan_ip = "192.168.1.4".into();
+        s.lan_interfaces = vec!["192.168.1.4".into()];
+        s.tailscale_address = "mac.tail.ts.net".into();
+        let tailnet = ["100.64.0.1".to_string()];
+        s.transport_mode = TransportMode::LanVpn;
+        assert_eq!(phone_addresses(&s, &tailnet)[0], "192.168.1.4:7445");
+        s.transport_mode = TransportMode::Tailscale;
+        assert_eq!(phone_addresses(&s, &tailnet)[0], "mac.tail.ts.net:7445");
+        assert_eq!(phone_addresses(&s, &[]), ["192.168.1.4:7445"]);
+    }
+
+    #[tokio::test]
+    async fn a_phone_key_cannot_act_as_a_peer() {
+        let mac = CoreEngine::new(7444);
+        let addr = serve(&mac, "Mac").await;
+        let key = pair_phone(&mac, &addr).await;
+        let beat = WireMessage::Heartbeat { ts_ms: 1 };
+        assert!(authenticated_roundtrip(&addr, &key, &beat, 1000)
+            .await
+            .is_err());
     }
 }
