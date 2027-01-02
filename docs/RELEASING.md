@@ -43,7 +43,7 @@ then pull the resulting `main` and tag on the other and run the same script: it 
 computer's installer and replaces its asset and the shared update feed in the same release. The second
 computer needs the same update signing key and `gh` signed in. The private key and shared
 passphrase are maintained in the owner's pCloud Tauri key inventory under
-`P:\#DCM-DEVELOPMENT\02-SYNC-DATA\TAURI-KEYS`; the app-specific key is in its `InputInSync`
+`P:\#DCM-DEVELOPMENT\02-SYNC-DATA\TAURI-KEYS` (and `~/pCloud Drive/#DCM-DEVELOPMENT/02-SYNC-DATA/TAURI-KEYS` on macOS); the app-specific key is in its `InputInSync`
 subfolder. Configure `TAURI_SIGNING_PRIVATE_KEY` to that `updater.key` path and configure the
 clone-local `inputinsync.signingPassphraseFile` Git setting to the protected
 `SIGNING-PASSPHRASE.txt` path. Never copy either secret into this repository.

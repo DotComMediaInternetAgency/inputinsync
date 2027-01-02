@@ -130,13 +130,16 @@ When adding a mapping feature, change `kvm.rs` with a test, then the Tauri comma
 
 ### Game mode
 
-One global switch (`game_mode`, saved); there are no per-game choices. `paused_game` is runtime state.
+One switch (`game_mode`, saved), shared by connected computers; there are no per-game choices. `paused_game` is runtime state.
 
 - **Game mode on** pauses at once and until turned off, with no detection needed, including from startup (before the hooks are installed). **Resume now** turns it off. With it off, a detected game only asks, and pauses if told, until that game closes.
 
+- **Sync** uses `GAME_STATE` (`send_game_state`, `apply_game_state`): sent on every change and repeated after each 3 s link check, each on its own authenticated connection and answered in kind. Change the switch only through `set_game_mode`, which raises `game_mode_rev` (saved). The higher count wins and on wins a tie (`game::supersedes`), so a computer that was away catches up.
+- **A peer's game** is borrowed, never copied into the switch or passed on (`PeerGames`). It ends when the peer reports none, disconnects, or is quiet for 10 s. A report with an older count is ignored, so that **Resume now**, which turns the switch off on every computer, cannot be undone by a late message.
+- **Only connected peers** count (`accepts`), so share-only and disconnected devices cannot pause this one. Handle `GAME_STATE` ahead of the paused checks in `dispatch_peer_message`, or a paused device could never be resumed.
 - **Detection** is `PlatformDriver::running_games` (`games.rs` and each driver), polled every 4 s. A game is gone after three checks without it (`game.rs`).
 - **Launchers:** add one in `games.rs` (rules and tests) and the driver that reads its record. Never count a launcher itself (`not_a_game`) or a broad folder (`too_broad`), since that would pause all the time. Amazon Games, EA and itch.io are found in their default folders.
-- **Pausing** (`apply_pause`) first ends control in both directions (`Kvm::pause`), then removes the input hooks (`set_input_hooks_paused`), and stops clipboard sync, mobile input and screen capture. Tabs and text still work.
+- **Pausing** (`apply_pause`) first ends control in both directions (`Kvm::pause`), then removes the input hooks (`set_input_hooks_paused`), and stops clipboard sync, mobile input and screen capture. Tabs and text still work. Call `apply_pause` after any change to the switch or to either kind of game.
 - **A paused device** sends an arriving pointer back with `EDGE_LEAVE`, so older peers need no change. It does not tell the peer why.
 - **Notifications** are native (`notify_mac.rs`, `notify_win.rs`) because Tauri's plugin has no desktop buttons. The Windows identifier must match `tauri.conf.json`.
 - Full-screen state is not used: videos and presentations look the same as games.

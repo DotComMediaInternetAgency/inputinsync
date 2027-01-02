@@ -439,6 +439,15 @@ pub enum WireMessage {
         json: String,
     },
     AppHandoffReq(AppHandoffRequest),
+    /// Keeps Game mode the same on paired computers. Answered in kind.
+    GameState {
+        /// The Game mode switch.
+        on: bool,
+        /// Counts changes to the switch, so that the newest one wins.
+        rev: u64,
+        /// The game the sender itself is paused for.
+        game: Option<String>,
+    },
     /// The controller pressed the send-a-tab shortcut: act on it here.
     TabPicker,
     /// What became of a tab that was answered with `Pending`.
@@ -664,6 +673,13 @@ impl WireMessage {
                 buf.push(*action);
             }
             Self::TabPicker => buf.push(0x38),
+            Self::GameState { on, rev, game } => {
+                buf.extend_from_slice(&[0x3D, u8::from(*on)]);
+                buf.extend_from_slice(&rev.to_le_bytes());
+                let game = game.as_deref().unwrap_or_default();
+                buf.extend_from_slice(&(game.len() as u32).to_le_bytes());
+                buf.extend_from_slice(game.as_bytes());
+            }
             Self::Role { share_only } => buf.extend_from_slice(&[0x39, u8::from(*share_only)]),
             Self::TextShare { text } => {
                 buf.push(0x3A);
@@ -966,6 +982,22 @@ impl WireMessage {
                 })
             }
             0x3B => Ok(Self::TextPicker),
+            0x3D => {
+                let head: [u8; 13] = p
+                    .get(..13)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or(ProtocolError::Truncated(op))?;
+                let mut rev = [0; 8];
+                rev.copy_from_slice(&head[1..9]);
+                let len = u32::from_le_bytes([head[9], head[10], head[11], head[12]]) as usize;
+                let game = p[13..].get(..len).ok_or(ProtocolError::Truncated(op))?;
+                let game = String::from_utf8(game.to_vec())?;
+                Ok(Self::GameState {
+                    on: head[0] != 0,
+                    rev: u64::from_le_bytes(rev),
+                    game: Some(game).filter(|g| !g.is_empty()),
+                })
+            }
             0x57 => Ok(Self::RemoteSession),
             0x58 => {
                 let json = p
@@ -1171,6 +1203,16 @@ mod tests {
                 text: "h\u{e9}llo".into(),
             },
             WireMessage::Role { share_only: true },
+            WireMessage::GameState {
+                on: true,
+                rev: 3,
+                game: None,
+            },
+            WireMessage::GameState {
+                on: false,
+                rev: u64::MAX,
+                game: Some("Caf\u{e9} Racer".into()),
+            },
             WireMessage::StatsRes { json: "{}".into() },
             WireMessage::Attach {
                 edge: ScreenEdge::Right,

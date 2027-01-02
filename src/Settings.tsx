@@ -217,7 +217,7 @@ export default function Settings() {
           <label className="flex items-center justify-between gap-2 text-body-md cursor-pointer">
             <span className="flex flex-col">
               <span>Game mode</span>
-              <span className="text-body-sm text-dark-outline">Pause switching until you turn this off</span>
+              <span className="text-body-sm text-dark-outline">Pause switching on connected computers until you turn this off</span>
             </span>
             <Toggle
               checked={hub.gameMode}

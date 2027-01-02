@@ -80,6 +80,7 @@ The local Clipboard Sync preference gates sending and applying clipboard message
 | `0x3A` | `TEXT_SHARE` | Source → Target | `len: u32`, `text` (UTF-8, 16 KB at most) | Text to show the receiving user. Answered with `APP_HANDOFF_RES`. |
 | `0x3B` | `TEXT_PICKER` | Controller → Target | *(empty)* | The send-text shortcut was pressed while controlling. |
 | `0x3C` | `TAB_ANSWER` | Target → Source | `id: u64`, `opened: u8` | The user opened or ignored a tab that was answered with `Pending`. `id` matches `APP_HANDOFF_REQ`. Sent as its own authenticated connection and echoed back. |
+| `0x3D` | `GAME_STATE` | Peer → Peer | `on: u8`, `rev: u64`, `len: u32`, `game: UTF-8` | The Game mode switch, its change count, and the game the sender is paused for (`len` 0 if none). Sent as its own authenticated connection and answered with the receiver's state. Ignored from devices that are not connected; handled while paused. Older builds close the connection and keep their own setting. |
 
 ### Controlled Device (Mobile ↔ Host)
 

@@ -9,6 +9,8 @@ and go up by `0.0.1` only when a release is approved.
 
 - **Stay awake while connected** (Settings → Phone, on by default): no sleep, screen saver or
   idle lock while a phone or the web remote is connected.
+- **Game mode syncs** between connected computers: turning it on or off, or pausing for a
+  game, applies to all of them.
 - The phone's app list shows which apps are hidden (minimised on Windows).
 - **Android app** (in `android/`): a native remote with trackpad, live screen, app switching,
   keyboard, clipboard and link sharing. Approve the phone once on the computer; no QR code.

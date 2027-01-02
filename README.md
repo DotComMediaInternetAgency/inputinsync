@@ -61,7 +61,7 @@ Choosing one computer for direction and the other for speed gives a hybrid. Your
 
 ### Game mode
 
-Turn on **Game mode** in **Settings → General** or the tray menu, and InputInSync pauses until you turn it off: no input crosses between computers. It is remembered after a restart. **Resume now** turns it off. If you were controlling that computer from another one, the pointer goes back to the other one. With Game mode off, a notification asks when a recognised game starts: **Pause until it closes**, or carry on.
+Turn on **Game mode** in **Settings → General** or the tray menu, and InputInSync pauses on this computer and the connected ones until you turn it off: no input crosses between computers. It is remembered after a restart. **Resume now** turns it off everywhere. If you were controlling that computer from another one, the pointer goes back to the other one. With Game mode off, a notification asks when a recognised game starts: **Pause until it closes**, or carry on. Pausing for a game pauses the connected computers too, until the game closes or you resume from any of them. All computers need a version with Game mode sync, and one that was away catches up when it reconnects.
 
 While paused, no input crosses in either direction, the keyboard and mouse hooks are removed, and clipboard sync, screen mirroring and mobile control stop. **Send a tab** and text sharing keep working.
 

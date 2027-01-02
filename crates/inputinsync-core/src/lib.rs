@@ -44,7 +44,7 @@ mod shortcuts;
 mod stats;
 mod tabs;
 
-use game::GameWatch;
+use game::{GameWatch, PeerGames};
 use kvm::{
     clean_keys, opposite, translate_key, windows_keys, wire_keys, Action, Ctx, Kvm, PeerView,
 };
@@ -247,7 +247,10 @@ pub struct HubSnapshot {
     /// Paused for as long as this is on.
     #[serde(default)]
     pub game_mode: bool,
-    /// The game InputInSync is paused for.
+    /// Counts changes to `game_mode` across paired computers.
+    #[serde(skip)]
+    game_mode_rev: u64,
+    /// The game InputInSync is paused for, naming the peer it runs on.
     #[serde(default)]
     pub paused_game: Option<String>,
     /// What Automatic currently means for each peer, in percent.
@@ -291,6 +294,8 @@ struct PersistedConfig {
     secondary_hotkey: Option<SwitchTrigger>,
     double_click_window_ms: Option<u16>,
     game_mode: Option<bool>,
+    #[serde(default)]
+    game_mode_rev: Option<u64>,
     clipboard_sync: Option<bool>,
     warp_sound: Option<bool>,
     #[serde(default)]
@@ -454,6 +459,9 @@ pub struct CoreEngine {
     /// Lock order: `state` is never held while taking `kvm`.
     kvm: Mutex<Kvm>,
     games: Mutex<GameWatch>,
+    peer_games: Mutex<PeerGames>,
+    /// Keeps two changes from pausing and resuming at once.
+    pause_lock: Mutex<()>,
     /// Set while a game has paused InputInSync.
     paused: AtomicBool,
     stats: Mutex<Stats>,
@@ -580,6 +588,7 @@ impl CoreEngine {
             switch_presets: default_switch_presets(),
             clipboard_sync: cfg.clipboard_sync.unwrap_or(true),
             game_mode: cfg.game_mode.unwrap_or(false),
+            game_mode_rev: cfg.game_mode_rev.unwrap_or(0),
             paused_game: None,
             warp_sound: cfg.warp_sound.unwrap_or(true),
             shared_control: cfg.shared_control.unwrap_or(true),
@@ -610,6 +619,8 @@ impl CoreEngine {
             controller_link: Mutex::new(None),
             kvm: Mutex::new(Kvm::default()),
             games: Default::default(),
+            peer_games: Default::default(),
+            pause_lock: Mutex::default(),
             paused: AtomicBool::new(false),
             stats: Mutex::new(Stats::load(
                 config_path().map(|p| p.with_file_name("stats.json")),
@@ -663,6 +674,7 @@ impl CoreEngine {
             double_click_window_ms: Some(s.double_click_window_ms),
             clipboard_sync: Some(s.clipboard_sync),
             game_mode: Some(s.game_mode),
+            game_mode_rev: Some(s.game_mode_rev),
             warp_sound: Some(s.warp_sound),
             shared_control: Some(s.shared_control),
             edge_resistance: Some(s.edge_resistance),
@@ -1829,17 +1841,22 @@ impl CoreEngine {
         self.paused.load(Ordering::SeqCst)
     }
 
-    /// Game mode pauses at once and until it is turned off.
+    /// Game mode pauses at once and until it is turned off, here and on
+    /// connected computers.
     pub fn set_game_mode(self: &Arc<Self>, on: bool) -> HubSnapshot {
         {
             let mut s = self.state.write().unwrap();
             s.game_mode = on;
+            s.game_mode_rev = s.game_mode_rev.saturating_add(1);
             self.persist(&s);
         }
         if !on {
             self.games.lock().unwrap().resume();
+            // Each peer says again if it is still playing.
+            self.peer_games.lock().unwrap().clear();
         }
         self.apply_pause();
+        self.send_game_state();
         self.snapshot()
     }
 
@@ -1851,22 +1868,122 @@ impl CoreEngine {
     fn choose_game(self: &Arc<Self>, choice: GameChoice) {
         self.games.lock().unwrap().choose(choice);
         self.apply_pause();
+        self.send_game_state();
     }
 
     fn observe_games(self: &Arc<Self>, running: &[Game]) {
-        let notice = self.games.lock().unwrap().observe(running);
+        let (notice, changed) = {
+            let mut games = self.games.lock().unwrap();
+            let before = games.paused_for().map(str::to_string);
+            let notice = games.observe(running);
+            (notice, before.as_deref() != games.paused_for())
+        };
         self.apply_pause();
+        if changed {
+            self.send_game_state();
+        }
         // With game mode on it is paused already, so there is nothing to ask.
         if let Some(notice) = notice.filter(|_| !self.state.read().unwrap().game_mode) {
             self.driver.show_game_notice(&notice);
         }
     }
 
-    /// Brings everything in line with game mode and the game being played.
-    fn apply_pause(self: &Arc<Self>) {
+    /// This device's switch and game, as peers are told them.
+    fn game_state(&self) -> WireMessage {
+        let (on, rev) = {
+            let s = self.state.read().unwrap();
+            (s.game_mode, s.game_mode_rev)
+        };
         let game = self.games.lock().unwrap().paused_for().map(str::to_string);
+        WireMessage::GameState { on, rev, game }
+    }
+
+    /// Takes a connected peer's switch and game.
+    fn apply_game_state(self: &Arc<Self>, peer_id: &str, on: bool, rev: u64, game: Option<String>) {
+        if !self.accepts(peer_id) {
+            return;
+        }
+        let (adopt, stale) = {
+            let mut s = self.state.write().unwrap();
+            let stale = rev < s.game_mode_rev;
+            let adopt = game::supersedes((on, rev), (s.game_mode, s.game_mode_rev));
+            if adopt {
+                s.game_mode = on;
+                s.game_mode_rev = rev;
+                self.persist(&s);
+            }
+            (adopt, stale)
+        };
+        if adopt && !on {
+            self.games.lock().unwrap().resume();
+        }
+        // A peer that has not seen the latest change may still report a game
+        // that the change ended.
+        if !stale {
+            self.peer_games
+                .lock()
+                .unwrap()
+                .report(peer_id, game, Instant::now());
+        }
+        self.apply_pause();
+    }
+
+    /// Tells every connected computer, and takes what each one answers.
+    fn send_game_state(self: &Arc<Self>) {
+        let Some(runtime) = self.runtime.get() else {
+            return;
+        };
+        let peers: Vec<(String, String, String)> = {
+            let s = self.state.read().unwrap();
+            s.peers
+                .iter()
+                .filter(|p| p.paired && p.auto_connect && !p.share_only)
+                .filter_map(|p| Some((p.id.clone(), p.address.clone(), self.peer_key(&p.id)?)))
+                .collect()
+        };
+        let msg = self.game_state();
+        for (id, addr, key) in peers {
+            let eng = Arc::clone(self);
+            let msg = msg.clone();
+            runtime.spawn(async move {
+                // Older builds and absent devices do not answer; the next
+                // check tries again.
+                if let Ok((WireMessage::GameState { on, rev, game }, _)) =
+                    authenticated_roundtrip(&addr, &key, &msg, 1500).await
+                {
+                    eng.apply_game_state(&id, on, rev, game);
+                }
+            });
+        }
+    }
+
+    /// Repeats the state, and ends a pause whose peer has gone.
+    fn sync_game_state(self: &Arc<Self>) {
+        self.peer_games
+            .lock()
+            .unwrap()
+            .expire(Instant::now(), |id| self.accepts(id));
+        self.apply_pause();
+        self.send_game_state();
+    }
+
+    /// Brings everything in line with game mode and the games being played.
+    fn apply_pause(self: &Arc<Self>) {
+        let _one_at_a_time = self.pause_lock.lock().unwrap();
+        let local = self.games.lock().unwrap().paused_for().map(str::to_string);
+        let remote = self
+            .peer_games
+            .lock()
+            .unwrap()
+            .first()
+            .map(|(id, game)| (id.to_string(), game.to_string()));
         let pause = {
             let mut s = self.state.write().unwrap();
+            let game = local.or_else(|| {
+                let (id, game) = remote?;
+                let peer = s.peers.iter().find(|p| p.id == id)?;
+                Some(format!("{game} on {}", peer.name))
+            });
             let pause = s.game_mode || game.is_some();
             s.paused_game = game;
             pause
@@ -2802,6 +2919,11 @@ fn dispatch_peer_message(
         WireMessage::AppHandoffReq(req) => return Some(eng.receive_tab(peer_id, req)),
         // Nothing else is accepted while this device is disconnected.
         _ if !wanted => {}
+        // Ahead of the pause checks, so that a paused device can be resumed.
+        WireMessage::GameState { on, rev, game } => {
+            eng.apply_game_state(peer_id, on, rev, game);
+            return Some(eng.game_state());
+        }
         // Paused for a game: a pointer that arrives goes straight back.
         WireMessage::PointerEnter {
             edge,
@@ -3234,6 +3356,7 @@ pub async fn serve_kvm_peer_network(engine: Arc<CoreEngine>, kvm_port: u16, disc
                 hooks_ready = start_hooks(&health_engine);
             }
             health_engine.check_links(&mut miss_counts).await;
+            health_engine.sync_game_state();
 
             // Ask Tailscale computers and every unpaired device who they are, so
             // that they appear and stay listed where broadcasts do not reach.
@@ -3605,6 +3728,60 @@ mod tests {
 
         a.remove_peer(&id).await;
         assert!(!other().paired && !other().connected);
+    }
+
+    #[tokio::test]
+    async fn game_mode_and_game_pauses_reach_both_devices() {
+        async fn until(what: impl Fn() -> bool) {
+            for _ in 0..300 {
+                if what() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the other device did not follow");
+        }
+        let (a, b) = (CoreEngine::new(7444), CoreEngine::new(7444));
+        let a_addr = serve(&a, "Device-A").await;
+        let b_addr = serve(&b, "Device-B").await;
+        a.upsert_discovered_peer(b_addr, "Device-B".into(), "macos".into(), "1x1".into());
+        let id = a.snapshot().peers[0].id.clone();
+        pair(&a, &b, &id).await;
+        a.deliver_link_state(&id).await.unwrap();
+        b.state.write().unwrap().peers[0].address = a_addr;
+        for engine in [&a, &b] {
+            engine.runtime.set(Handle::current()).unwrap();
+        }
+
+        // The switch, on at one device and off at the other.
+        a.set_game_mode(true);
+        until(|| b.snapshot().game_mode && b.is_paused()).await;
+        b.set_game_mode(false);
+        until(|| !a.snapshot().game_mode && !a.is_paused()).await;
+
+        // A game pause is borrowed, without touching the switch.
+        let game = Game {
+            id: "g".into(),
+            name: "Racer".into(),
+        };
+        a.games.lock().unwrap().observe(std::slice::from_ref(&game));
+        a.choose_game(GameChoice::PauseOnce);
+        until(|| b.is_paused()).await;
+        let shown = b.snapshot().paused_game.unwrap();
+        assert!(shown.starts_with("Racer on "), "{shown}");
+        assert!(!b.snapshot().game_mode);
+
+        // Resuming from the other device ends it on both.
+        b.resume_from_game();
+        until(|| !a.is_paused() && !b.is_paused()).await;
+        b.sync_game_state();
+        assert!(!b.is_paused());
+
+        // A disconnected device is left alone.
+        a.connect_peer(&id).await.unwrap();
+        a.set_game_mode(true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!b.snapshot().game_mode);
     }
 
     #[tokio::test]

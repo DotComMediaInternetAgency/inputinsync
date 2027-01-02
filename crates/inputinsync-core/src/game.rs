@@ -1,6 +1,51 @@
-//! Game mode: InputInSync pauses while a game runs.
+//! Game mode: InputInSync pauses while a game runs, here or on a paired computer.
+
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use inputinsync_platform::{Game, GameChoice, GameNotice};
+
+/// A peer's game is forgotten when it has not been reported for this long.
+const PEER_LEASE: Duration = Duration::from_secs(10);
+
+/// Whether a peer's Game mode switch, as `(on, rev)`, replaces this one. The
+/// newer change wins; of two equally new ones, on wins.
+pub(crate) fn supersedes(theirs: (bool, u64), mine: (bool, u64)) -> bool {
+    theirs.1 > mine.1 || (theirs.1 == mine.1 && theirs.0 && !mine.0)
+}
+
+/// The games that paired computers say they are paused for.
+#[derive(Debug, Default)]
+pub(crate) struct PeerGames(BTreeMap<String, (String, Instant)>);
+
+impl PeerGames {
+    /// Takes what a peer says now; `None` means it is not paused for a game.
+    pub fn report(&mut self, peer_id: &str, game: Option<String>, now: Instant) {
+        match game {
+            Some(game) => self.0.insert(peer_id.into(), (game, now)),
+            None => self.0.remove(peer_id),
+        };
+    }
+
+    /// Drops peers that are no longer connected or have gone quiet.
+    pub fn expire(&mut self, now: Instant, connected: impl Fn(&str) -> bool) {
+        self.0.retain(|id, (_, heard)| {
+            connected(id) && now.saturating_duration_since(*heard) < PEER_LEASE
+        });
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// One peer and its game, if any peer is playing.
+    pub fn first(&self) -> Option<(&str, &str)> {
+        let (id, (game, _)) = self.0.iter().next()?;
+        Some((id, game))
+    }
+}
 
 /// Checks that must miss a game before it counts as closed, so that one that
 /// restarts itself does not resume in between.
@@ -94,6 +139,38 @@ mod tests {
         watch.resume();
         assert_eq!(watch.observe(&[game("A")]), None);
         assert_eq!(watch.paused_for(), None);
+    }
+
+    #[test]
+    fn the_newest_switch_wins_and_on_wins_a_tie() {
+        assert!(supersedes((false, 2), (true, 1)));
+        assert!(!supersedes((false, 1), (true, 2)));
+        assert!(supersedes((true, 0), (false, 0)));
+        assert!(!supersedes((false, 0), (true, 0)));
+        assert!(!supersedes((true, 4), (true, 4)));
+    }
+
+    #[test]
+    fn a_peer_game_lasts_while_it_is_reported() {
+        let start = Instant::now();
+        let mut peers = PeerGames::default();
+        peers.report("pc", Some("A".into()), start);
+        peers.expire(start + PEER_LEASE / 2, |_| true);
+        assert_eq!(peers.first(), Some(("pc", "A")));
+        peers.expire(start + PEER_LEASE, |_| true);
+        assert_eq!(peers.first(), None);
+    }
+
+    #[test]
+    fn a_peer_game_ends_when_reported_over_or_disconnected() {
+        let now = Instant::now();
+        let mut peers = PeerGames::default();
+        peers.report("pc", Some("A".into()), now);
+        peers.report("pc", None, now);
+        assert_eq!(peers.first(), None);
+        peers.report("pc", Some("A".into()), now);
+        peers.expire(now, |_| false);
+        assert_eq!(peers.first(), None);
     }
 
     #[test]
